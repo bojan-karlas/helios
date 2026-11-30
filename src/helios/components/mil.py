@@ -952,11 +952,37 @@ def _peek_feature_dim(path: Path) -> int:
         return int(array_dataset(h, "features").shape[-1])
 
 
-def _read_hdf5_features(path: Path) -> NDArray[np.float32]:
+def _read_hdf5_features(path: Path, rows: NDArray[np.int64] | None = None) -> NDArray[np.float32]:
+    """The feature rows ``rows`` (sorted, unique; all rows when ``None``) without reading the others."""
     from helios.data.hdf5 import array_dataset
 
     with h5py.File(path, "r") as h:
-        return np.asarray(array_dataset(h, "features")[()], dtype=np.float32)
+        return _read_feature_rows(array_dataset(h, "features"), rows)
+
+
+def _read_feature_rows(data: h5py.Dataset, rows: NDArray[np.int64] | None) -> NDArray[np.float32]:
+    if rows is None or len(rows) == data.shape[0]:
+        return np.asarray(data[()], dtype=np.float32)
+    if len(rows) == 0:
+        return np.empty((0, *data.shape[1:]), dtype=np.float32)
+    return np.asarray(data[rows], dtype=np.float32)
+
+
+def _read_foreground(
+    features_path: Path, background_path: Path | None
+) -> tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.int64]]:
+    """``(features, rows, tile_ids)`` of the foreground tiles; background rows are never read.
+
+    ``rows`` are the foreground row indices in the feature file (for reading
+    row-aligned augmentation files); ``tile_ids`` are their tile ids.
+    """
+    from helios.data.hdf5 import array_dataset
+
+    with h5py.File(features_path, "r") as h:
+        data = array_dataset(h, "features")
+        is_background, tile_ids = _read_tile_background(background_path, int(data.shape[0]))
+        rows = np.flatnonzero(~is_background)
+        return _read_feature_rows(data, rows), rows, tile_ids[rows]
 
 
 def _read_tile_background(path: Path | None, n_tiles: int) -> tuple[NDArray[np.bool_], NDArray[np.int64]]:
@@ -987,16 +1013,13 @@ def _load_training_bag(
     aug_mode: Literal["replace", "augment", "separate"],
     rng: np.random.Generator,
 ) -> NDArray[np.float32]:
-    feats = _read_hdf5_features(ref.features_path)
-    is_background, _ = _read_tile_background(ref.background_path, len(feats))
-    foreground = ~is_background
-    feats = feats[foreground]
+    feats, foreground, _ = _read_foreground(ref.features_path, ref.background_path)
 
     aug_paths = ref.aug_features_paths
     if aug_mode == "separate" and aug_paths:
         raise ValueError("Separate-bag training references must be expanded before loading.")
     if aug_paths and aug_swap_prob > 0 and feats.shape[0] > 0:
-        aug_stacks = [_read_hdf5_features(p)[foreground] for p in aug_paths]
+        aug_stacks = [_read_hdf5_features(p, foreground) for p in aug_paths]
         if aug_mode == "replace":
             swap = rng.random(feats.shape[0]) < aug_swap_prob
             if swap.any():
@@ -1025,10 +1048,8 @@ def _load_training_bag(
 def _load_inference_bag(
     features_path: Path, background_path: Path | None
 ) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
-    feats = _read_hdf5_features(features_path)
-    is_background, tile_ids = _read_tile_background(background_path, len(feats))
-    foreground = ~is_background
-    return feats[foreground], tile_ids[foreground]
+    feats, _, tile_ids = _read_foreground(features_path, background_path)
+    return feats, tile_ids
 
 
 def _split_train_val(
@@ -1071,9 +1092,7 @@ def _score_bags(
     scores: list[tuple[SlideFeatureRef, float | None]] = []
     with torch.no_grad():
         for ref in feedback.phase(refs, phase) if feedback is not None else refs:
-            bag = _read_hdf5_features(ref.features_path)
-            is_background, _ = _read_tile_background(ref.background_path, len(bag))
-            bag = bag[~is_background]
+            bag, _, _ = _read_foreground(ref.features_path, ref.background_path)
             if bag.shape[0] == 0:
                 if feedback is not None and phase == "valid":
                     feedback.validation_skipped += 1

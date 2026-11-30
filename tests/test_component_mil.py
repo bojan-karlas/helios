@@ -297,6 +297,27 @@ def test_aug_mode_augment_appends_rows(tmp_path: Path) -> None:
     assert np.allclose(bag[n:], 1.0)
 
 
+@pytest.mark.parametrize("aug_mode", ["replace", "augment"])
+def test_augmented_rows_match_original_foreground(tmp_path: Path, aug_mode: str) -> None:
+    original, augmented = np.random.default_rng(0).normal(size=(2, 6, D)).astype(np.float32)
+    is_background = np.array([True, False, False, True, False, True])
+    ref = SlideFeatureRef(
+        image_id="A", features_path=tmp_path / "orig.hdf5", background_path=tmp_path / "background.parquet",
+        aug_features_paths=(tmp_path / "aug.hdf5",), label=1,
+    )
+    _write_features(ref.features_path, original)
+    _write_features(tmp_path / "aug.hdf5", augmented)
+    _write_background(ref.background_path, is_background)
+
+    bag = _load_training_bag(ref, aug_swap_prob=1.0, aug_mode=aug_mode, rng=np.random.default_rng(0))
+    foreground = ~is_background
+    expected = (
+        augmented[foreground] if aug_mode == "replace"
+        else np.concatenate([original[foreground], augmented[foreground]])
+    )
+    np.testing.assert_array_equal(bag, expected)
+
+
 @pytest.mark.parametrize("n_augmentations", [0, 1, 2])
 @pytest.mark.parametrize("val_frac", [0.0, 0.34])
 def test_separate_bags_expand_after_split(tmp_path, slides, monkeypatch, caplog, n_augmentations, val_frac):
