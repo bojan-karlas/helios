@@ -114,9 +114,82 @@ def test_morphology_serial_fold_loads_inputs_and_writes_bundle(
         return {"trained": True}
 
     monkeypatch.setattr(morphology, "train_morphology", fake_train)
-    morphology.fit_morphology(datasets=[root], dirs=storage_dirs(root), parallel=ParallelConfig())
+    morphology.fit_morphology(
+        datasets=[root], dirs=storage_dirs(root), parallel=ParallelConfig(), cluster_fit_mode="foldwise",
+    )
 
     assert store.exists("model_morphology", fold=None)
     assert set(captured["paths"]) == set(image_ids)
     assert set(captured["attention"]["image_id"]) == set(image_ids)
     assert set(captured["labels"]["image_id"]) == set(image_ids)
+
+
+def _cv_morphology_cohort(tmp_path: Path):
+    """8 slides, 2 folds, per-fold embeddings + attention whose tile mix follows the label."""
+    from dataclasses import replace
+
+    root = make_cohort(tmp_path / "synthetic-set", n_images=8, n_patients=8)
+    store = prepared_store(root)
+    meta = store.read("image_metadata")
+    splits = tmp_path / "splits.csv"
+    pd.DataFrame({"image_id": meta["image_id"], "fold": [(i // 2) % 2 for i in range(len(meta))]}).to_csv(
+        splits, index=False)
+    rng = np.random.default_rng(0)
+    for image_id, label in zip(meta["image_id"], meta["disease_pfs_recurred_5yfu"], strict=True):
+        is_a = rng.random(20) < (0.8 if label else 0.2)
+        for fold in (0, 1):
+            embeddings = np.where(is_a[:, None], 1.0, -1.0) + rng.normal(0, 0.05, (20, 4))
+            store.write("aligned_patch_embeddings", {"embeddings": embeddings.astype(np.float32)},
+                        fold=fold, image_id=image_id)
+            store.write("patch_attention", pd.DataFrame({"tile_id": np.arange(20), "attention": rng.random(20)}),
+                        fold=fold, image_id=image_id)
+    return root, replace(storage_dirs(root), splits_file=splits), store
+
+
+MORPHOLOGY_TEST_SETTINGS = {"n_pca": 2, "k_micro": 4, "k_neighbors": 2, "kmeans_threads": 1, "device": "cpu"}
+
+
+def test_pooled_morphology_shares_one_clustering(tmp_path: Path) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, **MORPHOLOGY_TEST_SETTINGS)
+
+    clustering = store.read("model_morphology_clustering")
+    assert clustering.embedding_folds == [0, 1]
+    assert all(store.read("model_morphology", fold=fold).clustering is None for fold in (0, 1))
+
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+    risk = store.read("patch_morphology_risk_score")
+    assert len(risk) == 8 and risk["risk_score"].notna().all()
+
+
+def test_morphology_settings_mismatch_requires_overwrite(tmp_path: Path) -> None:
+    root, dirs, _store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, **MORPHOLOGY_TEST_SETTINGS)
+    with pytest.raises(Exception, match="resolution"):
+        morphology.fit_morphology(datasets=[root], dirs=dirs, resolution=0.5, **MORPHOLOGY_TEST_SETTINGS)
+
+
+@pytest.mark.parametrize("mode", ["pooled", "foldwise"])
+def test_morphology_estimator_overwrite_keeps_clustering(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    from dataclasses import replace
+
+    from helios.data.bundle import load_bundle
+
+    root, dirs, _store = _cv_morphology_cohort(tmp_path)
+    # Save-only output dir, no --models-dir: the run must read back what it saved.
+    dirs = replace(dirs, models_dir=None, output_dir=tmp_path / "out")
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode=mode, **MORPHOLOGY_TEST_SETTINGS)
+
+    def no_reclustering(*args, **kwargs):
+        raise AssertionError("the clustering was refit")
+
+    monkeypatch.setattr(morphology, "fit_clustering", no_reclustering)
+    monkeypatch.setattr(morphology, "train_morphology", no_reclustering)
+    morphology.fit_morphology(
+        datasets=[root], dirs=dirs, cluster_fit_mode=mode, estimator="logreg_l2", overwrite=True,
+        **MORPHOLOGY_TEST_SETTINGS,
+    )
+    saved = [load_bundle(tmp_path / "out" / "models" / "morphology" / f"fold={fold}") for fold in (0, 1)]
+    assert {model.estimator_name for model in saved} == {"logreg_l2"}

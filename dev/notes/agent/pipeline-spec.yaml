@@ -495,7 +495,13 @@ artifacts:
     title: Morphology Model Bundle
     key: [fold]
     path: morphology/fold={fold}
-    description: PCA + Leiden clustering + cluster-presence risk model. One per fold.
+    description: Cluster-presence risk model (and, foldwise, its PCA + Leiden clustering). One per fold.
+
+  - id: model_morphology_clustering
+    role: models
+    title: Pooled Morphology Clustering Bundle
+    path: morphology/clustering
+    description: PCA + Leiden clustering shared by every fold (pooled fit mode), with its training slides' presence.
 
   - id: model_fusion
     role: models

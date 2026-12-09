@@ -528,7 +528,9 @@ Workers are scoped to a scheduling group (one dataset's feature extraction,
 one augmentation generation/embedding phase, or one MIL prediction fold).
 They are released on completion or failure, not kept as named actors between
 commands. Independent training folds run as Ray tasks: one GPU per MIL fold
-when available, and CPU reservations for concept, morphology, and risk folds.
+when available, and CPU reservations for concept and risk folds. Morphology
+reserves one GPU (with `--device cuda`) for the pooled clustering, or for each
+fold with `--cluster-fit-mode foldwise`; pooled risk-model folds use CPUs.
 Risk kinds retain their dependency ordering. Existing-output skips, provenance,
 and whole-cohort prediction reductions are unchanged. Explicit parallelism also
 applies when only one work unit is selected.

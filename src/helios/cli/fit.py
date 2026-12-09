@@ -227,12 +227,18 @@ def morphology(
     ray_address: str | None = RAY_ADDRESS,
     max_cpus: int | None = MAX_CPUS,
     output_dir: Path | None = OUTPUT_DIR,
+    cluster_fit_mode: str | None = typer.Option(
+        None, "--cluster-fit-mode",
+        help="pooled: one clustering over all folds' embeddings concatenated; foldwise: one clustering per fold.",
+    ),
     target: str | None = typer.Option(None, "--target", help="Outcome column to train against."),
     attention_cutoff: float | None = typer.Option(
         None, "--attention-cutoff", help="Cumulative attention-mass cutoff for the tile filter."
     ),
     n_pca: int | None = typer.Option(None, "--n-pca", help="PCA components before clustering."),
+    pca_fit_sample: int | None = typer.Option(None, "--pca-fit-sample", help="Tiles sampled to fit the PCA."),
     k_micro: int | None = typer.Option(None, "--k-micro", help="FAISS k-means over-cluster count."),
+    kmeans_niter: int | None = typer.Option(None, "--kmeans-niter", help="FAISS k-means iterations."),
     k_neighbors: int | None = typer.Option(None, "--k-neighbors", help="kNN graph neighbors for Leiden."),
     resolution: float | None = typer.Option(None, "--resolution", help="Leiden resolution parameter."),
     significance_alpha: float | None = typer.Option(
@@ -240,6 +246,7 @@ def morphology(
     ),
     estimator: str | None = typer.Option(None, "--estimator", help="Cluster-presence risk estimator."),
     seed: int | None = typer.Option(None, "--seed", help="Random seed."),
+    device: str | None = typer.Option(None, "--device", help="Torch device for the PCA fit and projection."),
     filter: str | None = _FILTER,
     config: Path | None = _CONFIG,
     overwrite: bool = _OVERWRITE,
@@ -261,15 +268,19 @@ def morphology(
         run_tag=run_tag, output_dir=output_dir,
     )
     overrides = {
+        "cluster_fit_mode": cluster_fit_mode,
         "target": target,
         "attention_cutoff": attention_cutoff,
         "n_pca": n_pca,
+        "pca_fit_sample": pca_fit_sample,
         "k_micro": k_micro,
+        "kmeans_niter": kmeans_niter,
         "k_neighbors": k_neighbors,
         "resolution": resolution,
         "significance_alpha": significance_alpha,
         "estimator": estimator,
         "seed": seed,
+        "device": device,
     }
     params = load_stage_params("fit", "morphology", config_path=config, overrides=overrides)
     fit_morphology(

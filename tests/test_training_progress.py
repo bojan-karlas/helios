@@ -114,3 +114,20 @@ def test_outer_stage_bar_is_silent_when_redirected(monkeypatch):
 @pytest.mark.parametrize(("seconds", "expected"), [(None, "estimating"), (3661, "01:01:01"), (-1, "00:00:00")])
 def test_duration(seconds, expected):
     assert duration(seconds) == expected
+
+
+def test_timed_logs_count_rate_and_eta(monkeypatch):
+    clock = iter([0.0, 10.0, 40.0, 50.0])
+    monkeypatch.setattr("helios.progress.progress.monotonic", lambda: next(clock))
+    sink = Sink()
+    progress = Progress(reporter=sink, use_tqdm=False)
+
+    assert list(progress.timed(["a", "b", "c"], "reading", interval=30)) == ["a", "b", "c"]
+    assert list(Progress.null().timed(["a"], "silent")) == ["a"]
+
+    messages = [fields["message"] for kind, fields in sink.events if kind == "log"]
+    assert messages == [
+        "reading 0/3 slides",
+        "reading 2/3 slides rate=0.05/s elapsed=00:00:40 ETA=00:00:20",
+        "reading 3/3 slides rate=0.06/s elapsed=00:00:50 ETA=00:00:00",
+    ]

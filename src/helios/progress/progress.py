@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from time import monotonic
 from typing import Any, Protocol, TypeVar
 
 T = TypeVar("T")
@@ -106,6 +108,33 @@ class Progress:
         if self.reporter is not None:
             self.reporter.event("task_done", desc=desc, count=n)
 
+    def timed(self, items: Sequence[T], desc: str, *, unit: str = "slides", interval: float = 30.0) -> Iterator[T]:
+        """Iterate ``items``, logging count, rate, elapsed time and ETA every ``interval`` seconds and at the end."""
+        total = len(items)
+        if not self.enabled or total == 0:
+            yield from items
+            return
+        self.log(f"{desc} 0/{total} {unit}")
+        started = last_log = monotonic()
+        for count, item in enumerate(items, 1):
+            yield item
+            now = monotonic()
+            if now - last_log >= interval or count == total:
+                elapsed = now - started
+                self.log(
+                    f"{desc} {count}/{total} {unit} rate={count / max(elapsed, 1e-9):.2f}/s "
+                    f"elapsed={duration(elapsed)} ETA={duration(elapsed / count * (total - count))}"
+                )
+                last_log = now
+
+    @contextmanager
+    def step(self, desc: str) -> Iterator[None]:
+        """Log the start of a single long call, then its elapsed time."""
+        self.log(f"{desc} started")
+        started = monotonic()
+        yield
+        self.log(f"{desc} done elapsed={duration(monotonic() - started)}")
+
     def subtask(self, desc: str) -> Progress:
         """A child progress sharing the same reporter (for nested work)."""
         if not self.enabled:
@@ -124,6 +153,15 @@ class Progress:
         except ImportError:
             return iterable
         return tqdm(iterable, total=total, desc=desc, disable=not sys.stderr.isatty())
+
+
+def duration(seconds: float | None) -> str:
+    """``HH:MM:SS``, or ``"estimating"`` when unknown."""
+    if seconds is None:
+        return "estimating"
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def _safe_len(iterable: Iterable[object]) -> int | None:

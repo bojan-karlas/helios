@@ -9,17 +9,11 @@ from typing import TypeVar
 
 from tqdm import tqdm
 
-from helios.progress.progress import Progress
+from helios.progress.progress import Progress, duration
 
 T = TypeVar("T")
 
-
-def duration(seconds: float | None) -> str:
-    if seconds is None:
-        return "estimating"
-    minutes, seconds = divmod(max(0, int(seconds)), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+__all__ = ["TrainingProgress", "duration"]
 
 
 class TrainingProgress:

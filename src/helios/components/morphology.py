@@ -1,51 +1,39 @@
 """Components: patch morphology analysis.
 
-* :func:`train_morphology` -- attention-cutoff filter → PCA → FAISS k-means
-  over-clustering → Leiden clustering → cluster exclusion (significance test)
-  → cluster-presence risk model.
+* :func:`fit_clustering` -- attention-cutoff tile filter, PCA, FAISS k-means
+  over-clustering, then Leiden on the micro-centroid kNN graph. Also returns
+  the training slides' cluster presence.
+* :func:`train_risk_model` -- cluster exclusion (significance test) and the
+  cluster-presence risk model, fit on precomputed presence.
+* :func:`train_morphology` -- both of the above on one embedding per slide.
 * :func:`infer_morphology` -- assign tiles to clusters, score cluster presence,
   and produce the patch-morphology risk score.
 
-Patch embeddings are per-tile (large), so they are passed as resolved paths and
-streamed lazily; attention tables are small and passed loaded. The owning stages
-live in :mod:`helios.stages.morphology`.
+A slide's tile embedding can be one model's embedding or several models'
+embeddings concatenated (one *block* per model, each L2-normalised separately
+so no model dominates). Patch embeddings are per-tile (large), so they are
+passed as resolved paths and streamed lazily; attention tables are small and
+passed loaded. The owning stages live in :mod:`helios.stages.morphology`.
 
-Ported from ``utility.py`` (the shared module behind
-``tile_analysis_v3_lean.ipynb`` / ``tile_analysis_external.ipynb`` /
-``tile_analysis_presence_table.ipynb``), with the following choices made to fit
-the HELIOS per-fold contract:
+Ported from the tile-clustering notebooks (``utility.py`` and
+``tile_clustering_pipeline.ipynb``), with these choices:
 
-* **Attention filter**: the *cumulative attention mass* cutoff
-  (``cumulative_attention_mask`` -- keep the smallest set of tiles whose
-  attention mass reaches ``attention_cutoff``), not a percentile-by-count
-  filter.
-* **Resolution**: the source notebooks sweep six Leiden resolutions and
-  hand-pick clusters per resolution; here ``resolution`` is a single
-  configurable value (one clustering per fold, like every other HELIOS
-  hyperparameter).
-* **No multi-model concatenation**: the notebooks concatenate embeddings across
-  5 *independently trained* models (12800-dim) because that was an
-  ensemble-of-separate-runs setup. HELIOS's fold structure is different -- each
-  fold already has its own single embedding space -- so PCA runs directly on
-  that fold's ``aligned_patch_embeddings`` (no concatenation).
-* **PCA backend**: the notebooks used GPU cuML PCA for the (much larger,
-  concatenated) embeddings; this uses ``sklearn.decomposition.PCA`` (CPU),
-  matching ``utility.preprocess``'s portable fallback.
-* **Cluster-presence feature**: only the plain cosine-weighted, per-slide
-  L1-normalized ``presence`` (not the ``_abovemed``/``_abovep25`` variants) --
-  this is the one ``tile_analysis_external.ipynb``'s own final model comparison
-  actually used.
-* **Risk estimator**: configurable (``estimator``), defaulting to
-  ``random_forest``, matching the notebook's model-zoo comparison; also
-  supports ``logreg_l2``, ``logreg_l1``, ``elasticnet``, ``gradient_boosting``.
-* **Target column**: like ``helios.stages.mil``/``helios.stages.risk``, the
-  outcome column is picked by the stage via a ``target`` parameter (the
-  notebooks hardcoded ``disease_pfs_recurred``; the stub's ``labels`` argument
-  is the raw per-slide metadata table with no target column named, so this adds
-  ``target`` rather than guessing a hardcoded column inside the component).
+* **Attention filter**: keep the smallest set of tiles whose attention mass
+  reaches ``attention_cutoff`` of the slide's total.
+* **Resolution**: one Leiden resolution per fit (the notebook swept six).
+* **PCA**: exact covariance eigendecomposition (the notebook's cuML PCA
+  computes the same) in torch, on CPU or GPU; components are sign-normalised
+  so each one's largest-magnitude entry is positive.
+* **k-means**: CPU FAISS with a fixed thread count, because the centroids
+  depend on the number of threads.
+* **Cluster-presence feature**: the plain cosine-weighted, per-slide
+  L1-normalised ``presence`` (not the notebook's ``_abovemed``/``_abovep25``
+  variants).
+* **Risk estimator**: configurable (``estimator``), default ``random_forest``.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -55,15 +43,16 @@ import igraph as ig
 import leidenalg as la
 import numpy as np
 import pandas as pd
+import torch
 from numpy.typing import NDArray
 from scipy.stats import mannwhitneyu
-from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 from statsmodels.stats.multitest import multipletests
 
 from helios.models.base import Model, register_model
+from helios.progress import DEFAULT_PROGRESS, Progress
 
 #: Outcome column used for cluster-significance testing + the risk model,
 #: matching helios.stages.mil's DEFAULT_TARGET.
@@ -79,6 +68,252 @@ MORPHOLOGY_ESTIMATORS: tuple[str, ...] = (
     "gradient_boosting",
 )
 
+#: Cap on how many attention-filtered tiles the PCA *fit* sees. The full pooled
+#: tile matrix (millions of tiles, up to 12800-dim) is never materialised.
+DEFAULT_MAX_PCA_FIT_SAMPLE: int = 200_000
+
+
+# =================================================================
+# Fitted objects
+# =================================================================
+class MorphologyClustering:
+    """One fitted tile clustering, plus the cluster presence of the slides it was fit on."""
+
+    def __init__(
+        self,
+        *,
+        n_blocks: int,
+        pca_mean: NDArray[np.float32],
+        pca_components: NDArray[np.float32],
+        micro_centroids: NDArray[np.float32],
+        micro_to_community: NDArray[np.int32],
+        cluster_centroids: NDArray[np.float32],
+        valid_clusters: NDArray[np.bool_],
+        attention_cutoff: float,
+        presence: pd.DataFrame,
+        embedding_folds: list[int | None] | None = None,
+    ) -> None:
+        self.n_blocks = n_blocks
+        self.pca_mean = pca_mean
+        self.pca_components = pca_components
+        self.micro_centroids = micro_centroids
+        self.micro_to_community = micro_to_community
+        self.cluster_centroids = cluster_centroids
+        self.valid_clusters = valid_clusters
+        self.attention_cutoff = attention_cutoff
+        self.presence = presence
+        #: Which fold models' embeddings form the blocks, in order (set by the stage).
+        self.embedding_folds = embedding_folds
+
+    def assign(
+        self,
+        embedding_paths: Sequence[Path],
+        slide_attention: pd.DataFrame,
+        *,
+        attention_cutoff: float | None = None,
+        device: str = "cpu",
+    ) -> tuple[pd.DataFrame, dict[int, float]]:
+        """Cluster ONE slide: ``(tile_clusters for all tiles, {cluster: presence})``.
+
+        Presence uses only the attention-cutoff-filtered tiles (``attention_cutoff``
+        defaults to the training cutoff).
+        """
+        cutoff = self.attention_cutoff if attention_cutoff is None else attention_cutoff
+        reps = _read_slide(embedding_paths, self.n_blocks)
+        slide_attention = slide_attention.sort_values("tile_id")
+        if len(slide_attention) != len(reps):
+            raise ValueError(f"{embedding_paths[0]}: {len(reps)} embeddings but {len(slide_attention)} attention rows.")
+        z = _project(reps, self.pca_mean, self.pca_components, self.n_blocks, device)
+        community = self.micro_to_community[_nearest(z, self.micro_centroids)]
+        tile_clusters = pd.DataFrame({"tile_id": slide_attention["tile_id"].to_numpy(), "cluster": community})
+
+        keep = _cumulative_attention_mask(slide_attention["attention"].to_numpy(), cutoff=cutoff)
+        cos_weight = _cosine_weight(z[keep], community[keep], self.cluster_centroids, self.valid_clusters)
+        tile_meta = pd.DataFrame({"image_id": "_single", "cluster": community[keep], "cos_weight": cos_weight})
+        presence_df = _build_presence_table(tile_meta, len(self.valid_clusters), self.valid_clusters)
+        presence = {
+            int(c): float(presence_df.loc[0, f"cluster_{c}_presence"]) if len(presence_df) else 0.0
+            for c in np.where(self.valid_clusters)[0]
+        }
+        return tile_clusters, presence
+
+
+@register_model("morphology_cluster_presence")
+class MorphologyModel(Model):
+    """Fitted cluster-presence risk model; ``clustering`` is ``None`` when it is shared and stored separately."""
+
+    def __init__(
+        self,
+        *,
+        feature_cluster_ids: list[int],
+        estimator_name: str,
+        estimator: Any,
+        scaler: StandardScaler | None,
+        clustering: MorphologyClustering | None = None,
+    ) -> None:
+        self.feature_cluster_ids = feature_cluster_ids
+        self.estimator_name = estimator_name
+        self.estimator = estimator
+        self.scaler = scaler
+        self.clustering = clustering
+
+    def fit(self, inputs: Any, **params: Any) -> MorphologyModel:
+        raise NotImplementedError("Use train_risk_model or train_morphology to construct a fitted MorphologyModel.")
+
+    def predict(self, inputs: Mapping[int, float]) -> float:
+        """Risk score from one slide's ``{cluster: presence}``."""
+        if not self.feature_cluster_ids:
+            return 0.5
+        x = np.array([[inputs.get(c, 0.0) for c in self.feature_cluster_ids]], dtype=np.float64)
+        if self.scaler is not None:
+            x = self.scaler.transform(x)
+        return float(self.estimator.predict_proba(x)[0, 1])
+
+
+# =================================================================
+# Fitting
+# =================================================================
+def fit_clustering(
+    embedding_paths: Mapping[str, Sequence[Path]],
+    attention: pd.DataFrame,
+    *,
+    attention_cutoff: float = 0.8,
+    n_pca: int = 256,
+    pca_fit_sample: int = DEFAULT_MAX_PCA_FIT_SAMPLE,
+    k_micro: int = 3000,
+    kmeans_niter: int = 25,
+    k_neighbors: int = 20,
+    resolution: float = 2.0,
+    seed: int = 42,
+    kmeans_threads: int = 24,
+    device: str = "cpu",
+    progress: Progress = DEFAULT_PROGRESS,
+) -> MorphologyClustering:
+    """Fit one clustering over the given slides.
+
+    ``embedding_paths`` maps ``image_id`` to one path per embedding block (the
+    same number for every slide). ``attention`` has one row per
+    ``(image_id, tile_id)``; it drives the cumulative-attention tile filter.
+    """
+    n_blocks = {len(paths) for paths in embedding_paths.values()}
+    if len(n_blocks) != 1:
+        raise ValueError(f"Every slide needs the same number of embedding blocks; found {sorted(n_blocks)}.")
+    blocks = n_blocks.pop()
+    by_image = _attention_by_image(attention)
+
+    keep_masks: dict[str, NDArray[np.bool_]] = {}
+    for image_id in embedding_paths:
+        slide = by_image.get(image_id)
+        if slide is None or slide.empty:
+            continue
+        keep = _cumulative_attention_mask(slide["attention"].to_numpy(), cutoff=attention_cutoff)
+        if keep.any():
+            keep_masks[image_id] = keep
+    total_kept = sum(int(k.sum()) for k in keep_masks.values())
+    if total_kept == 0:
+        raise ValueError("No tiles survived the attention-cutoff filter across all slides.")
+
+    # PCA fit on a seeded sample of kept tiles, read slide by slide.
+    rng = np.random.default_rng(seed)
+    sample = np.sort(rng.choice(total_kept, size=min(pca_fit_sample, total_kept), replace=False))
+    progress.log(f"kept tiles={total_kept:,} of slides={len(keep_masks)}; PCA sample={len(sample):,}")
+    rows: list[NDArray[np.float32]] = []
+    cursor = 0
+    for image_id in progress.timed(list(keep_masks), "reading the PCA sample"):
+        keep = keep_masks[image_id]
+        n = int(keep.sum())
+        local = sample[(sample >= cursor) & (sample < cursor + n)] - cursor
+        if len(local):
+            rows.append(_read_slide(embedding_paths[image_id], blocks)[keep][local])
+        cursor += n
+    with progress.step(f"PCA fit tiles={len(sample):,} -> {n_pca} dims device={device}"):
+        fit_rows = _l2_normalize_blocks(np.concatenate(rows, axis=0), blocks)
+        del rows
+        pca_mean, pca_components = _fit_pca(fit_rows, n_components=n_pca, device=device)
+    del fit_rows
+
+    # Project every kept tile; only the n_pca-dim result is held.
+    projected: list[NDArray[np.float32]] = []
+    meta: list[pd.DataFrame] = []
+    for image_id in progress.timed(list(keep_masks), "projecting kept tiles"):
+        keep = keep_masks[image_id]
+        reps = _read_slide(embedding_paths[image_id], blocks)[keep]
+        projected.append(_project(reps, pca_mean, pca_components, blocks, device))
+        meta.append(pd.DataFrame({"image_id": image_id, "tile_id": by_image[image_id]["tile_id"].to_numpy()[keep]}))
+    reps_pca = np.concatenate(projected, axis=0)
+    tile_meta = pd.concat(meta, ignore_index=True)
+
+    k_eff = max(1, min(k_micro, reps_pca.shape[0]))
+    with progress.step(
+        f"k-means tiles={len(reps_pca):,} k={k_eff} iterations={kmeans_niter} threads={kmeans_threads}"
+    ):
+        micro_labels, micro_centroids = _faiss_kmeans_overcluster(
+            reps_pca, k=k_eff, seed=seed, niter=kmeans_niter, threads=kmeans_threads
+        )
+    with progress.step(f"Leiden centroids={k_eff} neighbors={k_neighbors} resolution={resolution}"):
+        micro_to_community = _leiden_communities(
+            micro_centroids, k_neighbors=k_neighbors, resolution=resolution, seed=seed
+        )
+    n_clusters = int(micro_to_community.max()) + 1 if len(micro_to_community) else 0
+    labels = micro_to_community[micro_labels]
+    cluster_centroids, valid = _compute_cluster_centroids(reps_pca, labels, n_clusters)
+    tile_meta["cluster"] = labels
+    tile_meta["cos_weight"] = _cosine_weight(reps_pca, labels, cluster_centroids, valid)
+
+    return MorphologyClustering(
+        n_blocks=blocks,
+        pca_mean=pca_mean,
+        pca_components=pca_components,
+        micro_centroids=micro_centroids,
+        micro_to_community=micro_to_community,
+        cluster_centroids=cluster_centroids,
+        valid_clusters=valid,
+        attention_cutoff=attention_cutoff,
+        presence=_build_presence_table(tile_meta, n_clusters, valid),
+    )
+
+
+def train_risk_model(
+    presence: pd.DataFrame,
+    labels: pd.DataFrame,
+    *,
+    target: str = DEFAULT_TARGET,
+    significance_alpha: float = 0.05,
+    estimator: MorphologyEstimator = "random_forest",
+    seed: int = 42,
+    clustering: MorphologyClustering | None = None,
+) -> MorphologyModel:
+    """Fit cluster exclusion + the presence risk model on the slides in ``labels``.
+
+    ``presence`` has one row per image (``cluster_<c>_presence`` columns);
+    ``labels`` holds ``image_id`` and ``target`` for the training slides.
+    """
+    if estimator not in MORPHOLOGY_ESTIMATORS:
+        raise ValueError(f"Unknown estimator {estimator!r}. Available: {list(MORPHOLOGY_ESTIMATORS)}.")
+    y_by_image = labels.set_index("image_id")[target]
+    table = presence[presence["image_id"].isin(y_by_image.index)].copy()
+    table[target] = table["image_id"].map(y_by_image)
+    table = table.dropna(subset=[target])
+    table[target] = table[target].astype(int)
+
+    cluster_ids = sorted(int(col.split("_")[1]) for col in table.columns if col.endswith("_presence"))
+    valid = np.zeros(max(cluster_ids, default=-1) + 1, dtype=bool)
+    valid[cluster_ids] = True
+    feature_cluster_ids = sorted(_significant_clusters(table, valid, target=target, alpha=significance_alpha))
+
+    est, needs_scaling = _make_estimator(estimator, seed=seed)
+    scaler: StandardScaler | None = None
+    x = table[[f"cluster_{c}_presence" for c in feature_cluster_ids]].to_numpy(dtype=np.float64)
+    y = table[target].to_numpy(dtype=int)
+    if needs_scaling:
+        scaler = StandardScaler().fit(x)
+        x = scaler.transform(x)
+    est.fit(x, y)
+    return MorphologyModel(
+        feature_cluster_ids=feature_cluster_ids, estimator_name=estimator, estimator=est, scaler=scaler,
+        clustering=clustering,
+    )
+
 
 def train_morphology(
     patch_embedding_paths: dict[str, Path],
@@ -87,268 +322,148 @@ def train_morphology(
     *,
     target: str = DEFAULT_TARGET,
     attention_cutoff: float = 0.8,
-    n_pca: int = 50,
+    n_pca: int = 256,
+    pca_fit_sample: int = DEFAULT_MAX_PCA_FIT_SAMPLE,
     k_micro: int = 3000,
+    kmeans_niter: int = 25,
     k_neighbors: int = 20,
-    resolution: float = 1.0,
+    resolution: float = 2.0,
     significance_alpha: float = 0.05,
     estimator: MorphologyEstimator = "random_forest",
     seed: int = 42,
-) -> Model:
-    """Fit the morphology clustering + cluster-presence risk model for one fold.
-
-    GRAIN: one fold (its per-fold patch embeddings/attention) per call.
-
-    Parameters
-    ----------
-    patch_embedding_paths:
-        ``image_id -> aligned_patch_embeddings path`` (streamed lazily).
-    attention:
-        Per-tile attention scores, one row per (image_id, tile_id) -- used for
-        the cumulative-attention-mass filter before clustering.
-    labels:
-        Per-slide metadata (one row per image_id); ``target`` selects the
-        outcome column used for cluster significance + the risk model.
-    attention_cutoff:
-        Keep the smallest set of each slide's tiles whose attention mass
-        reaches this fraction of the slide's total attention.
-    n_pca:
-        PCA component count prior to clustering.
-    k_micro:
-        FAISS spherical k-means over-cluster count (micro-clusters).
-    k_neighbors:
-        k-NN graph neighbors per micro-cluster centroid, for Leiden.
-    resolution:
-        Leiden resolution parameter (one clustering, not a sweep).
-    significance_alpha:
-        BH-adjusted p-value threshold for a cluster's presence to be
-        significantly associated with ``target`` (Mann-Whitney U); clusters
-        failing this are excluded as risk-model features (but still reported
-        in ``patch_morphology_presence``).
-    estimator:
-        Which classifier fits the cluster-presence risk model (see
-        :data:`MORPHOLOGY_ESTIMATORS`).
-    seed:
-        Random seed (PCA, k-means, Leiden, estimator).
-
-    Returns the fitted bundle (PCA + Leiden + cluster-exclusion + risk model).
-    """
-    if estimator not in MORPHOLOGY_ESTIMATORS:
-        raise ValueError(f"Unknown estimator {estimator!r}. Available: {list(MORPHOLOGY_ESTIMATORS)}.")
-
-    reps_pca, tile_meta, pca_mean, pca_components = _fit_pca_streaming(
-        patch_embedding_paths, attention, attention_cutoff=attention_cutoff, n_pca=n_pca, seed=seed
+    kmeans_threads: int = 24,
+    device: str = "cpu",
+    progress: Progress = DEFAULT_PROGRESS,
+) -> MorphologyModel:
+    """Fit a clustering and its risk model on one embedding per slide (one fold)."""
+    clustering = fit_clustering(
+        {image_id: [path] for image_id, path in patch_embedding_paths.items()}, attention,
+        attention_cutoff=attention_cutoff, n_pca=n_pca, pca_fit_sample=pca_fit_sample, k_micro=k_micro,
+        kmeans_niter=kmeans_niter, k_neighbors=k_neighbors, resolution=resolution, seed=seed,
+        kmeans_threads=kmeans_threads, device=device, progress=progress,
     )
-    if reps_pca.shape[0] == 0:
-        raise ValueError("No tiles survived the attention-cutoff filter across all slides.")
-
-    k_micro_eff = max(1, min(k_micro, reps_pca.shape[0]))
-    micro_labels, micro_centroids = _faiss_kmeans_overcluster(reps_pca, k=k_micro_eff, seed=seed)
-    micro_to_community = _leiden_communities(micro_centroids, k_neighbors=k_neighbors, resolution=resolution, seed=seed)
-
-    n_clusters = int(micro_to_community.max()) + 1 if len(micro_to_community) else 0
-    tile_meta = tile_meta.copy()
-    tile_meta["cluster"] = micro_to_community[micro_labels]
-
-    cluster_centroids, valid = _compute_cluster_centroids(reps_pca, tile_meta["cluster"].to_numpy(), n_clusters)
-    tile_meta["cos_weight"] = _cosine_weight(reps_pca, tile_meta["cluster"].to_numpy(), cluster_centroids, valid)
-
-    presence = _build_presence_table(tile_meta, n_clusters, valid)
-    y_by_image = labels.set_index("image_id")[target]
-    presence[target] = presence["image_id"].map(y_by_image)
-    presence = presence.dropna(subset=[target])
-    presence[target] = presence[target].astype(int)
-
-    significant = _significant_clusters(presence, valid, target=target, alpha=significance_alpha)
-    feature_cluster_ids = sorted(significant)
-    feat_cols = [f"cluster_{c}_presence" for c in feature_cluster_ids]
-
-    est, needs_scaling = _make_estimator(estimator, seed=seed)
-    scaler: StandardScaler | None = None
-    x = presence[feat_cols].to_numpy(dtype=np.float64)
-    y = presence[target].to_numpy(dtype=int)
-    if needs_scaling:
-        scaler = StandardScaler().fit(x)
-        x = scaler.transform(x)
-    est.fit(x, y)
-
-    return MorphologyModel(
-        pca_mean=pca_mean,
-        pca_components=pca_components,
-        micro_centroids=micro_centroids,
-        micro_to_community=micro_to_community,
-        cluster_centroids=cluster_centroids,
-        valid_clusters=valid,
-        feature_cluster_ids=feature_cluster_ids,
-        estimator_name=estimator,
-        estimator=est,
-        scaler=scaler,
-        attention_cutoff=attention_cutoff,
+    return train_risk_model(
+        clustering.presence, labels, target=target, significance_alpha=significance_alpha, estimator=estimator,
+        seed=seed, clustering=clustering,
     )
 
 
+# =================================================================
+# Inference
+# =================================================================
 def infer_morphology(
     models: dict[int | None, Model],
     patch_embedding_paths: dict[int | None, dict[str, Path]],
     attention: dict[int | None, pd.DataFrame],
     splits: pd.DataFrame | None,
+    *,
+    clustering: MorphologyClustering | None = None,
+    attention_cutoff: float | None = None,
+    device: str = "cpu",
+    progress: Progress = DEFAULT_PROGRESS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Assign clusters, score cluster presence, and produce morphology risk.
 
-    GRAIN: the scored cohort per call. Inputs are keyed by fold (each fold's
-    model + that fold's per-image patch-embedding paths + attention).
+    Inputs are keyed by fold (each fold's risk model, that fold's per-image
+    patch-embedding paths and attention). ``attention_cutoff`` overrides the
+    training cutoff for presence.
 
-    Reduction differs by output, because cluster IDs live in a *per-fold*
-    embedding space (fold A's cluster 5 is not fold B's cluster 5) while a risk
-    score is a comparable scalar across folds:
+    * With a shared ``clustering`` (pooled), each slide is clustered once from
+      the concatenated ``clustering.embedding_folds`` embeddings and the fold
+      models' mean attention, so ``tile_clusters`` and presence are fold-free
+      and comparable across slides; each fold model scores that presence.
+    * Without one (foldwise), every fold model uses its own clustering, and
+      ``tile_clusters`` / presence take the image's test-fold assignment on a
+      CV cohort (the first fold's on deploy).
 
-    * ``tile_clusters`` / ``patch_morphology_presence`` -- OOF-select the
-      image's test-fold assignment on a CV cohort; on deploy (``splits`` is
-      ``None``, no test-fold concept) fall back to the first fold's model as
-      the single canonical clustering.
-    * ``patch_morphology_risk_score`` -- OOF-select the test-fold score on a CV
-      cohort / ensemble-average across folds on deploy, carrying a ``fold``
-      provenance column (matching every other HELIOS risk reduction).
-
-    Returns
-    -------
-    tuple
-        ``(tile_clusters, patch_morphology_presence, patch_morphology_risk_score)``;
-        clusters/presence are fold-free, the risk score carries a ``fold``
-        provenance column.
+    The risk score takes the test-fold score on a CV cohort and the fold mean
+    on deploy, with a ``fold`` provenance column.
     """
     folds = sorted(models.keys(), key=lambda f: (f is None, f))
     if not folds:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(columns=["image_id", "risk_score", "fold"])
-
     image_ids = sorted(next(iter(patch_embedding_paths.values())).keys())
+    risk_rows: list[dict[str, object]] = []
+
+    if clustering is not None:
+        block_folds = clustering.embedding_folds if clustering.embedding_folds is not None else folds
+        slide_attention = _attention_by_image(mean_attention([attention[f] for f in block_folds]))
+        clusters, presence_rows = [], []
+        for image_id in progress.timed(image_ids, "clustering slides"):
+            paths = [patch_embedding_paths[f][image_id] for f in block_folds]
+            tile_clusters, presence = clustering.assign(
+                paths, slide_attention[image_id], attention_cutoff=attention_cutoff, device=device
+            )
+            clusters.append(tile_clusters.assign(image_id=image_id))
+            presence_rows.append({"image_id": image_id, **_presence_columns(presence)})
+            risk_rows.extend(
+                {"image_id": image_id, "risk_score": models[f].predict(presence), "fold": f} for f in folds
+            )
+        tile_clusters_out = pd.concat(clusters, ignore_index=True) if clusters else pd.DataFrame()
+        return tile_clusters_out, pd.DataFrame(presence_rows), _reduce_risk(pd.DataFrame(risk_rows), splits)
 
     clusters_per_fold: dict[int | None, pd.DataFrame] = {}
     presence_per_fold: dict[int | None, pd.DataFrame] = {}
-    risk_rows: list[dict[str, object]] = []
-
     for fold in folds:
         model = models[fold]
-        assert isinstance(model, MorphologyModel)
-        fold_attention = attention[fold]
-        fold_clusters, fold_presence, fold_risk = [], [], []
-        for image_id in image_ids:
+        assert isinstance(model, MorphologyModel) and model.clustering is not None
+        by_image = _attention_by_image(attention[fold])
+        fold_clusters, fold_presence = [], []
+        for image_id in progress.timed(image_ids, f"clustering slides fold={fold}"):
             path = patch_embedding_paths[fold].get(image_id)
             if path is None:
                 continue
-            att = fold_attention[fold_attention["image_id"] == image_id]
-            clusters_df, presence_row, risk_score = model.predict((path, att))
-            clusters_df = clusters_df.assign(image_id=image_id)
-            fold_clusters.append(clusters_df)
-            fold_presence.append({"image_id": image_id, **presence_row})
-            fold_risk.append({"image_id": image_id, "risk_score": risk_score, "fold": fold})
-        clusters_per_fold[fold] = (
-            pd.concat(fold_clusters, ignore_index=True) if fold_clusters else pd.DataFrame()
-        )
+            tile_clusters, presence = model.clustering.assign(
+                [path], by_image[image_id], attention_cutoff=attention_cutoff, device=device
+            )
+            fold_clusters.append(tile_clusters.assign(image_id=image_id))
+            fold_presence.append({"image_id": image_id, **_presence_columns(presence)})
+            risk_rows.append({"image_id": image_id, "risk_score": model.predict(presence), "fold": fold})
+        clusters_per_fold[fold] = pd.concat(fold_clusters, ignore_index=True) if fold_clusters else pd.DataFrame()
         presence_per_fold[fold] = pd.DataFrame(fold_presence)
-        risk_rows.extend(fold_risk)
-
-    risk_df = pd.DataFrame(risk_rows)
-    risk_reduced = _reduce_risk(risk_df, splits)
 
     canonical_fold = _oof_fold_map(image_ids, splits) if splits is not None else None
-    tile_clusters = _select_canonical(clusters_per_fold, image_ids, canonical_fold, id_col="image_id")
-    presence = _select_canonical(presence_per_fold, image_ids, canonical_fold, id_col="image_id")
-
-    return tile_clusters, presence, risk_reduced
-
-
-# =================================================================
-# Model bundle
-# =================================================================
-@register_model("morphology_cluster_presence")
-class MorphologyModel(Model):
-    """Fitted morphology bundle: PCA + FAISS/Leiden clustering + risk estimator."""
-
-    def __init__(
-        self,
-        *,
-        pca_mean: NDArray[np.float32],
-        pca_components: NDArray[np.float32],
-        micro_centroids: NDArray[np.float32],
-        micro_to_community: NDArray[np.int32],
-        cluster_centroids: NDArray[np.float32],
-        valid_clusters: NDArray[np.bool_],
-        feature_cluster_ids: list[int],
-        estimator_name: str,
-        estimator: Any,
-        scaler: StandardScaler | None,
-        attention_cutoff: float,
-    ) -> None:
-        self.pca_mean = pca_mean
-        self.pca_components = pca_components
-        self.micro_centroids = micro_centroids
-        self.micro_to_community = micro_to_community
-        self.cluster_centroids = cluster_centroids
-        self.valid_clusters = valid_clusters
-        self.feature_cluster_ids = feature_cluster_ids
-        self.estimator_name = estimator_name
-        self.estimator = estimator
-        self.scaler = scaler
-        self.attention_cutoff = attention_cutoff
-
-    def fit(self, inputs: Any, **params: Any) -> MorphologyModel:
-        raise NotImplementedError("Use train_morphology to construct a fitted MorphologyModel.")
-
-    def predict(self, inputs: tuple[Path, pd.DataFrame]) -> tuple[pd.DataFrame, dict[str, float], float]:
-        """Score ONE image: full-grid tile clusters, cluster presence, risk score.
-
-        ``inputs`` is ``(patch_embeddings_path, attention_df_for_this_image)``.
-        Cluster assignment covers ALL foreground tiles (for reporting); the
-        presence table and risk score use only the attention-cutoff-filtered
-        subset, matching how the model was trained.
-        """
-        path, image_attention = inputs
-        reps = _read_patch_embeddings(path)
-        image_attention = image_attention.sort_values("tile_id")
-        tile_ids = image_attention["tile_id"].to_numpy()
-        attn_values = image_attention["attention"].to_numpy()
-
-        micro, _sim = _project_and_assign(reps, self.pca_mean, self.pca_components, self.micro_centroids)
-        community = self.micro_to_community[micro]
-        tile_clusters = pd.DataFrame({"tile_id": tile_ids, "cluster": community})
-
-        keep = _cumulative_attention_mask(attn_values, cutoff=self.attention_cutoff)
-        reps_pca_filtered = _project_pca(reps[keep], self.pca_mean, self.pca_components)
-        community_filtered = community[keep]
-        cos_weight = _cosine_weight(
-            reps_pca_filtered, community_filtered, self.cluster_centroids, self.valid_clusters
-        )
-        tile_meta = pd.DataFrame(
-            {"image_id": "_single", "cluster": community_filtered, "cos_weight": cos_weight}
-        )
-        n_clusters = len(self.valid_clusters)
-        presence_df = _build_presence_table(tile_meta, n_clusters, self.valid_clusters)
-        presence_row = {
-            c: (
-                float(presence_df.loc[0, f"cluster_{c}_presence"])
-                if f"cluster_{c}_presence" in presence_df.columns and len(presence_df)
-                else 0.0
-            )
-            for c in np.where(self.valid_clusters)[0]
-        }
-
-        feat_cols = [f"cluster_{c}_presence" for c in self.feature_cluster_ids]
-        x = np.array([[presence_row.get(c, 0.0) for c in self.feature_cluster_ids]], dtype=np.float64)
-        if self.scaler is not None:
-            x = self.scaler.transform(x)
-        risk_score = float(self.estimator.predict_proba(x)[0, 1]) if feat_cols else 0.5
-
-        presence_named = {f"cluster_{c}_presence": v for c, v in presence_row.items()}
-        return tile_clusters, presence_named, risk_score
+    tile_clusters_out = _select_canonical(clusters_per_fold, image_ids, canonical_fold, id_col="image_id")
+    presence_out = _select_canonical(presence_per_fold, image_ids, canonical_fold, id_col="image_id")
+    return tile_clusters_out, presence_out, _reduce_risk(pd.DataFrame(risk_rows), splits)
 
 
 # =================================================================
 # Internal helpers
 # =================================================================
+def _presence_columns(presence: Mapping[int, float]) -> dict[str, float]:
+    return {f"cluster_{c}_presence": v for c, v in presence.items()}
+
+
+def _attention_by_image(attention: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """One tile_id-sorted attention table per image (grouped once, not filtered per slide)."""
+    if attention.empty:
+        return {}
+    return {str(i): g.sort_values("tile_id") for i, g in attention.groupby("image_id", sort=False)}
+
+
+def mean_attention(tables: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Per-tile attention averaged over fold models; every model must cover the same tiles."""
+    stacked = pd.concat(tables, ignore_index=True)
+    counts = stacked.groupby(["image_id", "tile_id"]).size()
+    if (counts != len(tables)).any():
+        raise ValueError("Fold models' attention tables cover different tiles.")
+    return stacked.groupby(["image_id", "tile_id"], as_index=False, sort=False)["attention"].mean()
+
+
 def _read_patch_embeddings(path: Path) -> NDArray[np.float32]:
     with h5py.File(path, "r") as h:
         return np.asarray(h["embeddings"][()], dtype=np.float32)
+
+
+def _read_slide(paths: Sequence[Path], n_blocks: int) -> NDArray[np.float32]:
+    """One slide's tile embedding: the blocks side by side, in ``paths`` order."""
+    if len(paths) != n_blocks:
+        raise ValueError(f"Expected {n_blocks} embedding blocks, got {len(paths)}.")
+    blocks = [_read_patch_embeddings(p) for p in paths]
+    if len({len(b) for b in blocks}) != 1:
+        raise ValueError(f"Embedding blocks have different tile counts: {[str(p) for p in paths]}.")
+    return blocks[0] if n_blocks == 1 else np.concatenate(blocks, axis=1)
 
 
 def _cumulative_attention_mask(attention: NDArray[np.float64], cutoff: float) -> NDArray[np.bool_]:
@@ -369,152 +484,77 @@ def _l2_normalize(x: NDArray[np.float32], eps: float = 1e-12) -> NDArray[np.floa
     return x / np.maximum(norms, eps)
 
 
-#: Cap on how many attention-filtered tiles the PCA *fit* sees, matching the
-#: source notebook's GPU cuML cell (``fit_idx = rng.choice(n_samples, size=
-#: min(200_000, n_samples), ...)``). Fitting `sklearn.PCA` on the FULL pooled
-#: tile matrix (unbounded, one training cohort can retain 10M+ tiles after the
-#: attention-cutoff filter -- ~100+GB at float32 2560-dim) is what OOM-killed an
-#: earlier run; the notebook avoided this by fitting on a bounded subsample and
-#: keeping the full array memory-mapped on disk rather than resident in RAM.
-DEFAULT_MAX_PCA_FIT_SAMPLE: int = 200_000
+def _l2_normalize_blocks(x: NDArray[np.float32], n_blocks: int) -> NDArray[np.float32]:
+    """L2-normalise each of the ``n_blocks`` equal-width column blocks separately."""
+    n, d = x.shape
+    blocks = x.reshape(n, n_blocks, d // n_blocks)
+    norms = np.linalg.norm(blocks, axis=2, keepdims=True)
+    return (blocks / np.maximum(norms, 1e-12)).reshape(n, d).astype(np.float32)
 
 
-def _keep_mask_and_tile_ids(
-    image_attention: pd.DataFrame, *, attention_cutoff: float
-) -> tuple[NDArray[np.bool_], NDArray[np.int64]]:
-    """Cumulative-attention keep mask + matching tile_ids for one slide's rows.
-
-    ``image_attention`` must already be sorted by ``tile_id`` -- the same order
-    the raw per-slide feature array is written in (tile_id 0..N-1), so the
-    returned mask indexes directly into that array.
-    """
-    keep = _cumulative_attention_mask(image_attention["attention"].to_numpy(), cutoff=attention_cutoff)
-    tile_ids = image_attention["tile_id"].to_numpy()[keep]
-    return keep, tile_ids
+def _resolve_device(device: str) -> torch.device:
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        return torch.device("cpu")
+    return torch.device(device)
 
 
-def _fit_pca_streaming(
-    patch_embedding_paths: dict[str, Path],
-    attention: pd.DataFrame,
-    *,
-    attention_cutoff: float,
-    n_pca: int,
-    seed: int,
-    max_fit_sample: int = DEFAULT_MAX_PCA_FIT_SAMPLE,
-) -> tuple[NDArray[np.float32], pd.DataFrame, NDArray[np.float32], NDArray[np.float32]]:
-    """Attention-filter every slide, fit PCA on a bounded subsample, then project.
-
-    Three passes, each memory-bounded regardless of cohort size:
-
-    1. Attention only (already in memory, no HDF5 reads) -- compute each slide's
-       cumulative-attention keep mask/tile_ids.
-    2. Read the (small) subset of slides needed to assemble a random
-       ``max_fit_sample``-tile subsample across the whole pool, and fit PCA on
-       just that.
-    3. Re-read each slide's kept tiles once more, in isolation, and project them
-       through the now-fitted PCA immediately -- only the tiny ``n_pca``-dim
-       result is retained, not the raw high-dim features.
-
-    The full pooled raw tile matrix (which can be 100+GB across a large
-    training cohort) is never materialized; each slide's transient raw array is
-    read from its own on-disk HDF5 (cheap -- no need to hold it, or any other
-    slide's, in RAM once its rows are extracted/projected).
-    """
-    keep_info: dict[str, tuple[NDArray[np.bool_], NDArray[np.int64]]] = {}
-    counts: dict[str, int] = {}
-    for image_id in patch_embedding_paths:
-        image_attention = attention[attention["image_id"] == image_id].sort_values("tile_id")
-        if image_attention.empty:
-            continue
-        keep, tile_ids = _keep_mask_and_tile_ids(image_attention, attention_cutoff=attention_cutoff)
-        if keep.sum() == 0:
-            continue
-        keep_info[image_id] = (keep, tile_ids)
-        counts[image_id] = int(keep.sum())
-
-    total_kept = sum(counts.values())
-    if total_kept == 0:
-        return (
-            np.empty((0, 0), dtype=np.float32),
-            pd.DataFrame(columns=["image_id", "tile_id"]),
-            np.empty(0, dtype=np.float32),
-            np.empty((0, 0), dtype=np.float32),
-        )
-
-    rng = np.random.default_rng(seed)
-    fit_sample_size = min(max_fit_sample, total_kept)
-    global_sample = np.sort(rng.choice(total_kept, size=fit_sample_size, replace=False))
-
-    sample_by_image: dict[str, list[int]] = {}
-    cursor = 0
-    gi = 0
-    for image_id, n in counts.items():
-        while gi < len(global_sample) and global_sample[gi] < cursor + n:
-            sample_by_image.setdefault(image_id, []).append(int(global_sample[gi] - cursor))
-            gi += 1
-        cursor += n
-        if gi >= len(global_sample):
-            break
-
-    fit_rows: list[NDArray[np.float32]] = []
-    for image_id, local_idx in sample_by_image.items():
-        keep, _ = keep_info[image_id]
-        reps = _read_patch_embeddings(patch_embedding_paths[image_id])
-        fit_rows.append(reps[keep][local_idx])
-    fit_sample = _l2_normalize(np.concatenate(fit_rows, axis=0).astype(np.float32))
-    del fit_rows
-
-    n_pca_eff = min(n_pca, fit_sample.shape[0], fit_sample.shape[1])
-    pca = PCA(n_components=n_pca_eff, random_state=seed)
-    pca.fit(fit_sample)
-    pca_mean = pca.mean_.astype(np.float32)
-    pca_components = pca.components_.astype(np.float32)
-    del fit_sample
-
-    pca_rows: list[NDArray[np.float32]] = []
-    meta_rows: list[pd.DataFrame] = []
-    for image_id, (keep, tile_ids) in keep_info.items():
-        reps = _read_patch_embeddings(patch_embedding_paths[image_id])
-        pca_rows.append(_project_pca(reps[keep], pca_mean, pca_components))
-        meta_rows.append(pd.DataFrame({"image_id": image_id, "tile_id": tile_ids}))
-
-    reps_pca = np.concatenate(pca_rows, axis=0)
-    tile_meta = pd.concat(meta_rows, ignore_index=True)
-    return reps_pca, tile_meta, pca_mean, pca_components
+def _fit_pca(
+    x: NDArray[np.float32], *, n_components: int, device: str
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Exact PCA by covariance eigendecomposition (float64): ``(mean, components [k, d])``."""
+    k = min(n_components, x.shape[0], x.shape[1])
+    t = torch.from_numpy(x).to(_resolve_device(device), torch.float64)
+    mean = t.mean(dim=0)
+    t -= mean
+    cov = t.T @ t / max(t.shape[0] - 1, 1)
+    del t
+    _, vectors = torch.linalg.eigh(cov)
+    components = vectors[:, -k:].flip(1).T
+    # Deterministic sign: each component's largest-magnitude entry is positive.
+    pivot = components.abs().argmax(dim=1)
+    components *= torch.sign(components[torch.arange(k, device=components.device), pivot]).unsqueeze(1)
+    return mean.float().cpu().numpy(), components.float().cpu().numpy()
 
 
-def _project_pca(
-    reps: NDArray[np.float32], pca_mean: NDArray[np.float32], pca_components: NDArray[np.float32]
-) -> NDArray[np.float32]:
-    x = _l2_normalize(reps.astype(np.float32))
-    z = (x - pca_mean) @ pca_components.T
-    return _l2_normalize(z.astype(np.float32))
-
-
-def _faiss_kmeans_overcluster(
-    reps_pca: NDArray[np.float32], *, k: int, seed: int, niter: int = 25
-) -> tuple[NDArray[np.int32], NDArray[np.float32]]:
-    n, d = reps_pca.shape
-    kmeans = faiss.Kmeans(d=d, k=k, niter=niter, seed=seed, gpu=False, spherical=True, verbose=False)
-    kmeans.train(np.ascontiguousarray(reps_pca))
-    centroids = _l2_normalize(kmeans.centroids.astype(np.float32))
-    index = faiss.IndexFlatIP(d)
-    index.add(np.ascontiguousarray(centroids))
-    _, assignment = index.search(np.ascontiguousarray(reps_pca), 1)
-    return assignment[:, 0].astype(np.int32), centroids
-
-
-def _project_and_assign(
+def _project(
     reps: NDArray[np.float32],
     pca_mean: NDArray[np.float32],
     pca_components: NDArray[np.float32],
-    centroids: NDArray[np.float32],
-) -> tuple[NDArray[np.int32], NDArray[np.float32]]:
-    z = _project_pca(reps, pca_mean, pca_components)
+    n_blocks: int,
+    device: str,
+) -> NDArray[np.float32]:
+    """Block-normalise, project to PCA space, and L2-normalise (dot product = cosine)."""
+    dev = _resolve_device(device)
+    x = torch.from_numpy(np.ascontiguousarray(reps, dtype=np.float32)).to(dev)
+    n, d = x.shape
+    x = torch.nn.functional.normalize(x.reshape(n, n_blocks, d // n_blocks), dim=2, eps=1e-12).reshape(n, d)
+    mean = torch.from_numpy(pca_mean).to(dev)
+    components = torch.from_numpy(pca_components).to(dev)
+    z = torch.nn.functional.normalize((x - mean) @ components.T, dim=1, eps=1e-12)
+    return z.cpu().numpy()
+
+
+def _nearest(z: NDArray[np.float32], centroids: NDArray[np.float32]) -> NDArray[np.int32]:
     index = faiss.IndexFlatIP(centroids.shape[1])
-    index.add(np.ascontiguousarray(centroids.astype(np.float32)))
-    sims, idx = index.search(np.ascontiguousarray(z), 1)
-    return idx[:, 0].astype(np.int32), sims[:, 0].astype(np.float32)
+    index.add(np.ascontiguousarray(centroids, dtype=np.float32))
+    _, idx = index.search(np.ascontiguousarray(z), 1)
+    return idx[:, 0].astype(np.int32)
+
+
+def _faiss_kmeans_overcluster(
+    reps_pca: NDArray[np.float32], *, k: int, seed: int, niter: int = 25, threads: int = 24
+) -> tuple[NDArray[np.int32], NDArray[np.float32]]:
+    previous = faiss.omp_get_max_threads()
+    faiss.omp_set_num_threads(threads)
+    try:
+        kmeans = faiss.Kmeans(
+            d=reps_pca.shape[1], k=k, niter=niter, seed=seed, gpu=False, spherical=True, verbose=False
+        )
+        kmeans.train(np.ascontiguousarray(reps_pca))
+        centroids = _l2_normalize(kmeans.centroids.astype(np.float32))
+        return _nearest(reps_pca, centroids), centroids
+    finally:
+        faiss.omp_set_num_threads(previous)
 
 
 def _build_knn_graph(centroids: NDArray[np.float32], *, k_neighbors: int) -> ig.Graph:

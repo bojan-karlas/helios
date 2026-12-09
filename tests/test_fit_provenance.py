@@ -31,9 +31,9 @@ NON_TRAINING_KEYS = {"progress", "fold", "val_slides", "trace_dir", "trace_slide
         }),
         (concept, "concept", "train_concepts", "model_concepts", {"n_bootstrap": 3}),
         (morphology, "morphology", "train_morphology", "model_morphology", {
-            "target": "disease_pfs_recurred", "attention_cutoff": 0.6, "n_pca": 2,
-            "k_micro": 4, "k_neighbors": 3, "resolution": 0.7,
-            "significance_alpha": 0.1, "estimator": "logreg_l2", "seed": 7,
+            "cluster_fit_mode": "foldwise", "target": "disease_pfs_recurred", "attention_cutoff": 0.6, "n_pca": 2,
+            "pca_fit_sample": 100, "k_micro": 4, "kmeans_niter": 3, "k_neighbors": 3, "resolution": 0.7,
+            "significance_alpha": 0.1, "estimator": "logreg_l2", "seed": 7, "kmeans_threads": 2, "device": "cpu",
         }),
         (risk, "risk", "train_risk_model", "model_clinical", {
             "risk": ["clinical"], "target": "disease_pfs_recurred", "staging_feature": "path_thickness",

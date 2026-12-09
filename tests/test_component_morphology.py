@@ -95,7 +95,8 @@ def test_train_morphology_roundtrip(cohort: dict) -> None:
         seed=0,
     )
     assert isinstance(model, MorphologyModel)
-    assert model.cluster_centroids.shape[1] == 8  # n_pca
+    assert model.clustering is not None
+    assert model.clustering.cluster_centroids.shape[1] == 8  # n_pca
     assert len(model.feature_cluster_ids) >= 1
 
 
@@ -151,3 +152,42 @@ def test_infer_morphology_cv_selects_test_fold(cohort: dict) -> None:
     for idx, image_id in enumerate(image_ids):
         expected_fold = 0 if idx < half else 1
         assert risk.loc[image_id, "fold"] == expected_fold
+
+
+def test_pca_matches_sklearn_exact_pca() -> None:
+    from sklearn.decomposition import PCA
+
+    from helios.components.morphology import _fit_pca
+
+    x = (np.random.default_rng(0).normal(size=(300, 20)) * np.linspace(5, 1, 20)).astype(np.float32)
+    mean, components = _fit_pca(x, n_components=5, device="cpu")
+    reference = PCA(n_components=5, svd_solver="covariance_eigh").fit(x)
+    np.testing.assert_allclose(mean, reference.mean_, atol=1e-5)
+    np.testing.assert_allclose(np.abs(np.sum(components * reference.components_, axis=1)), 1.0, atol=1e-5)
+
+
+def test_pooled_prediction_reproduces_training_presence(cohort: dict, tmp_path: Path) -> None:
+    from helios.components.morphology import fit_clustering, train_risk_model
+
+    second = {}
+    for image_id, path in cohort["paths"].items():
+        with h5py.File(path, "r") as h:
+            embeddings = h["embeddings"][()]
+        second[image_id] = tmp_path / "block2" / f"{image_id}.hdf5"
+        _write_embeddings(second[image_id], -embeddings + np.random.default_rng(1).normal(0, 0.01, embeddings.shape))
+    clustering = fit_clustering(
+        {i: [p, second[i]] for i, p in cohort["paths"].items()}, cohort["attention"],
+        n_pca=8, k_micro=6, k_neighbors=3, kmeans_threads=1, seed=0,
+    )
+    clustering.embedding_folds = [0, 1]
+    model = train_risk_model(clustering.presence, cohort["labels"], seed=0)
+
+    tile_clusters, presence, risk = infer_morphology(
+        {0: model, 1: model}, {0: cohort["paths"], 1: second}, {0: cohort["attention"], 1: cohort["attention"]},
+        splits=None, clustering=clustering,
+    )
+
+    assert len(tile_clusters) == N_SLIDES * N_TILES
+    expected = clustering.presence.set_index("image_id").sort_index()
+    pd.testing.assert_frame_equal(presence.set_index("image_id").sort_index()[expected.columns], expected)
+    assert risk["risk_score"].between(0.0, 1.0).all()

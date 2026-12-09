@@ -31,11 +31,16 @@ fit:
     weight_decay: 0.0001
   morphology:
     attention_cutoff: 0.8
+    cluster_fit_mode: pooled
+    device: cuda
     estimator: random_forest
     k_micro: 3000
     k_neighbors: 20
-    n_pca: 50
-    resolution: 1.0
+    kmeans_niter: 25
+    kmeans_threads: 24
+    n_pca: 256
+    pca_fit_sample: 200000
+    resolution: 2.0
     seed: 42
     significance_alpha: 0.05
     target: disease_pfs_recurred_5yfu
@@ -60,7 +65,9 @@ predict:
     model: virchow2
     scores_only: false
     size_mm: 0.25
-  morphology: {}
+  morphology:
+    attention_cutoff: null
+    device: cuda
   risk:
     cellular_size_mm: 0.25
     clinical_features:

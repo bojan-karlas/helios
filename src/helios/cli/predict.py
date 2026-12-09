@@ -140,6 +140,10 @@ def morphology(
     ray_address: str | None = RAY_ADDRESS,
     max_cpus: int | None = MAX_CPUS,
     output_dir: Path | None = OUTPUT_DIR,
+    attention_cutoff: float | None = typer.Option(
+        None, "--attention-cutoff", help="Attention-mass cutoff for cluster presence (default: the training value)."
+    ),
+    device: str | None = typer.Option(None, "--device", help="Torch device for projecting tile embeddings."),
     filter: str | None = _FILTER,
     config: Path | None = _CONFIG,
     overwrite: bool = _OVERWRITE,
@@ -160,7 +164,10 @@ def morphology(
         logs_dir=logs_dir,
         run_tag=run_tag, output_dir=output_dir,
     )
-    params = load_stage_params("predict", "morphology", config_path=config)
+    params = load_stage_params(
+        "predict", "morphology", config_path=config,
+        overrides={"attention_cutoff": attention_cutoff, "device": device},
+    )
     predict_morphology(
         datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel, overwrite=overwrite,
         progress=invocation.progress(),
