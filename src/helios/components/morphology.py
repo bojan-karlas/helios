@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import faiss
 import h5py
@@ -53,6 +53,9 @@ from statsmodels.stats.multitest import multipletests
 
 from helios.models.base import Model, register_model
 from helios.progress import DEFAULT_PROGRESS, Progress
+
+if TYPE_CHECKING:
+    from helios.components.morphology_consensus import MorphologyConsensusClustering
 
 #: Outcome column used for cluster-significance testing + the risk model,
 #: matching helios.stages.mil's DEFAULT_TARGET.
@@ -128,13 +131,7 @@ class MorphologyClustering:
         tile_clusters = pd.DataFrame({"tile_id": slide_attention["tile_id"].to_numpy(), "cluster": community})
 
         keep = _cumulative_attention_mask(slide_attention["attention"].to_numpy(), cutoff=cutoff)
-        cos_weight = _cosine_weight(z[keep], community[keep], self.cluster_centroids, self.valid_clusters)
-        tile_meta = pd.DataFrame({"image_id": "_single", "cluster": community[keep], "cos_weight": cos_weight})
-        presence_df = _build_presence_table(tile_meta, len(self.valid_clusters), self.valid_clusters)
-        presence = {
-            int(c): float(presence_df.loc[0, f"cluster_{c}_presence"]) if len(presence_df) else 0.0
-            for c in np.where(self.valid_clusters)[0]
-        }
+        presence = slide_presence(z[keep], community[keep], self.cluster_centroids, self.valid_clusters)
         return tile_clusters, presence
 
 
@@ -195,20 +192,63 @@ def fit_clustering(
     same number for every slide). ``attention`` has one row per
     ``(image_id, tile_id)``; it drives the cumulative-attention tile filter.
     """
+    blocks, pca_mean, pca_components, reps_pca, tile_meta = fit_projection(
+        embedding_paths, attention, attention_cutoff=attention_cutoff, n_pca=n_pca,
+        pca_fit_sample=pca_fit_sample, seed=seed, device=device, progress=progress,
+    )
+    k_eff = max(1, min(k_micro, reps_pca.shape[0]))
+    with progress.step(
+        f"k-means tiles={len(reps_pca):,} k={k_eff} iterations={kmeans_niter} threads={kmeans_threads}"
+    ):
+        micro_labels, micro_centroids = _faiss_kmeans_overcluster(
+            reps_pca, k=k_eff, seed=seed, niter=kmeans_niter, threads=kmeans_threads
+        )
+    with progress.step(f"Leiden centroids={k_eff} neighbors={k_neighbors} resolution={resolution}"):
+        micro_to_community = _leiden_communities(
+            micro_centroids, k_neighbors=k_neighbors, resolution=resolution, seed=seed
+        )
+    n_clusters = int(micro_to_community.max()) + 1 if len(micro_to_community) else 0
+    labels = micro_to_community[micro_labels]
+    cluster_centroids, valid = _compute_cluster_centroids(reps_pca, labels, n_clusters)
+    tile_meta["cluster"] = labels
+    tile_meta["cos_weight"] = _cosine_weight(reps_pca, labels, cluster_centroids, valid)
+
+    return MorphologyClustering(
+        n_blocks=blocks,
+        pca_mean=pca_mean,
+        pca_components=pca_components,
+        micro_centroids=micro_centroids,
+        micro_to_community=micro_to_community,
+        cluster_centroids=cluster_centroids,
+        valid_clusters=valid,
+        attention_cutoff=attention_cutoff,
+        presence=_build_presence_table(tile_meta, n_clusters, valid),
+    )
+
+
+def fit_projection(
+    embedding_paths: Mapping[str, Sequence[Path]],
+    attention: pd.DataFrame,
+    *,
+    attention_cutoff: float,
+    n_pca: int,
+    pca_fit_sample: int,
+    seed: int,
+    device: str,
+    progress: Progress = DEFAULT_PROGRESS,
+    precise: bool = False,
+) -> tuple[int, NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], pd.DataFrame]:
+    """Fit PCA and project the attention-selected tiles, without clustering them.
+
+    Returns ``(n_blocks, pca_mean, pca_components, projected tiles, tile keys)``;
+    the tile keys (``image_id``, ``tile_id``) are in the projected rows' order.
+    ``precise`` projects with :func:`project_and_assign` instead of float32.
+    """
     n_blocks = {len(paths) for paths in embedding_paths.values()}
     if len(n_blocks) != 1:
         raise ValueError(f"Every slide needs the same number of embedding blocks; found {sorted(n_blocks)}.")
     blocks = n_blocks.pop()
-    by_image = _attention_by_image(attention)
-
-    keep_masks: dict[str, NDArray[np.bool_]] = {}
-    for image_id in embedding_paths:
-        slide = by_image.get(image_id)
-        if slide is None or slide.empty:
-            continue
-        keep = _cumulative_attention_mask(slide["attention"].to_numpy(), cutoff=attention_cutoff)
-        if keep.any():
-            keep_masks[image_id] = keep
+    by_image, keep_masks = _selection_masks(list(embedding_paths), attention, attention_cutoff)
     total_kept = sum(int(k.sum()) for k in keep_masks.values())
     if total_kept == 0:
         raise ValueError("No tiles survived the attention-cutoff filter across all slides.")
@@ -238,39 +278,15 @@ def fit_clustering(
     for image_id in progress.timed(list(keep_masks), "projecting kept tiles"):
         keep = keep_masks[image_id]
         reps = _read_slide(embedding_paths[image_id], blocks)[keep]
-        projected.append(_project(reps, pca_mean, pca_components, blocks, device))
+        if precise:
+            projected.append(project_and_assign(reps, pca_mean, pca_components, blocks, device=device)[0])
+        else:
+            projected.append(_project(reps, pca_mean, pca_components, blocks, device))
         meta.append(pd.DataFrame({"image_id": image_id, "tile_id": by_image[image_id]["tile_id"].to_numpy()[keep]}))
     reps_pca = np.concatenate(projected, axis=0)
     tile_meta = pd.concat(meta, ignore_index=True)
 
-    k_eff = max(1, min(k_micro, reps_pca.shape[0]))
-    with progress.step(
-        f"k-means tiles={len(reps_pca):,} k={k_eff} iterations={kmeans_niter} threads={kmeans_threads}"
-    ):
-        micro_labels, micro_centroids = _faiss_kmeans_overcluster(
-            reps_pca, k=k_eff, seed=seed, niter=kmeans_niter, threads=kmeans_threads
-        )
-    with progress.step(f"Leiden centroids={k_eff} neighbors={k_neighbors} resolution={resolution}"):
-        micro_to_community = _leiden_communities(
-            micro_centroids, k_neighbors=k_neighbors, resolution=resolution, seed=seed
-        )
-    n_clusters = int(micro_to_community.max()) + 1 if len(micro_to_community) else 0
-    labels = micro_to_community[micro_labels]
-    cluster_centroids, valid = _compute_cluster_centroids(reps_pca, labels, n_clusters)
-    tile_meta["cluster"] = labels
-    tile_meta["cos_weight"] = _cosine_weight(reps_pca, labels, cluster_centroids, valid)
-
-    return MorphologyClustering(
-        n_blocks=blocks,
-        pca_mean=pca_mean,
-        pca_components=pca_components,
-        micro_centroids=micro_centroids,
-        micro_to_community=micro_to_community,
-        cluster_centroids=cluster_centroids,
-        valid_clusters=valid,
-        attention_cutoff=attention_cutoff,
-        presence=_build_presence_table(tile_meta, n_clusters, valid),
-    )
+    return blocks, pca_mean, pca_components, reps_pca, tile_meta
 
 
 def train_risk_model(
@@ -357,7 +373,7 @@ def infer_morphology(
     attention: dict[int | None, pd.DataFrame],
     splits: pd.DataFrame | None,
     *,
-    clustering: MorphologyClustering | None = None,
+    clustering: MorphologyClustering | MorphologyConsensusClustering | None = None,
     attention_cutoff: float | None = None,
     device: str = "cpu",
     progress: Progress = DEFAULT_PROGRESS,
@@ -368,7 +384,7 @@ def infer_morphology(
     patch-embedding paths and attention). ``attention_cutoff`` overrides the
     training cutoff for presence.
 
-    * With a shared ``clustering`` (pooled), each slide is clustered once from
+    * With a shared ``clustering`` (pooled or consensus), each slide is clustered once from
       the concatenated ``clustering.embedding_folds`` embeddings and the fold
       models' mean attention, so ``tile_clusters`` and presence are fold-free
       and comparable across slides; each fold model scores that presence.
@@ -431,6 +447,48 @@ def infer_morphology(
 # =================================================================
 # Internal helpers
 # =================================================================
+def selected_tiles(image_ids: Sequence[str], attention: pd.DataFrame, cutoff: float) -> pd.DataFrame:
+    """``(image_id, tile_id)`` of the attention-selected tiles, in fitting order."""
+    by_image, keep_masks = _selection_masks(image_ids, attention, cutoff)
+    frames = [
+        pd.DataFrame({"image_id": image_id, "tile_id": by_image[image_id]["tile_id"].to_numpy()[keep]})
+        for image_id, keep in keep_masks.items()
+    ]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["image_id", "tile_id"])
+
+
+def _selection_masks(
+    image_ids: Sequence[str], attention: pd.DataFrame, cutoff: float
+) -> tuple[dict[str, pd.DataFrame], dict[str, NDArray[np.bool_]]]:
+    """Per-image attention tables and the cumulative-attention masks of images with selected tiles."""
+    by_image = _attention_by_image(attention)
+    keep_masks: dict[str, NDArray[np.bool_]] = {}
+    for image_id in image_ids:
+        slide = by_image.get(image_id)
+        if slide is None or slide.empty:
+            continue
+        keep = _cumulative_attention_mask(slide["attention"].to_numpy(), cutoff=cutoff)
+        if keep.any():
+            keep_masks[image_id] = keep
+    return by_image, keep_masks
+
+
+def slide_presence(
+    z: NDArray[np.float32],
+    clusters: NDArray[np.int32],
+    cluster_centroids: NDArray[np.float32],
+    valid: NDArray[np.bool_],
+) -> dict[int, float]:
+    """One slide's ``{cluster: presence}`` from its selected tiles' projections and clusters."""
+    cos_weight = _cosine_weight(z, clusters, cluster_centroids, valid)
+    tile_meta = pd.DataFrame({"image_id": "_single", "cluster": clusters, "cos_weight": cos_weight})
+    presence_df = _build_presence_table(tile_meta, len(valid), valid)
+    return {
+        int(c): float(presence_df.loc[0, f"cluster_{c}_presence"]) if len(presence_df) else 0.0
+        for c in np.where(valid)[0]
+    }
+
+
 def _presence_columns(presence: Mapping[int, float]) -> dict[str, float]:
     return {f"cluster_{c}_presence": v for c, v in presence.items()}
 
@@ -532,6 +590,56 @@ def _project(
     components = torch.from_numpy(pca_components).to(dev)
     z = torch.nn.functional.normalize((x - mean) @ components.T, dim=1, eps=1e-12)
     return z.cpu().numpy()
+
+
+def project_and_assign(
+    reps: NDArray[np.float32],
+    pca_mean: NDArray[np.float32],
+    pca_components: NDArray[np.float32],
+    n_blocks: int,
+    centroids: NDArray[np.float32] | None = None,
+    *,
+    device: str = "cpu",
+    batch_size: int = 2048,
+) -> tuple[NDArray[np.float32], NDArray[np.int32] | None]:
+    """Float64 :func:`_project` plus an exhaustive nearest-centroid search.
+
+    Unlike float32 FAISS, the winner does not depend on batch size, tile order,
+    or thread count: scores within a conservative float64 dot-product roundoff
+    bound of the best are ties, and ties go to the smallest centroid ID. Returns
+    ``(float32 projections, labels or None when no centroids are given)``.
+    """
+    if reps.ndim != 2 or reps.shape[1] % n_blocks:
+        raise ValueError(f"Embedding shape {reps.shape} does not split into {n_blocks} blocks.")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    if not np.isfinite(reps).all():
+        raise ValueError("Embeddings contain non-finite values.")
+    dev = _resolve_device(device)
+    mean = torch.as_tensor(np.ascontiguousarray(pca_mean), dtype=torch.float64, device=dev)
+    components = torch.as_tensor(np.ascontiguousarray(pca_components), dtype=torch.float64, device=dev)
+    if mean.shape != (reps.shape[1],) or components.shape[1] != reps.shape[1]:
+        raise ValueError("Embedding and fitted projection dimensions differ.")
+    centers = None
+    if centroids is not None:
+        centers = torch.as_tensor(np.ascontiguousarray(centroids), dtype=torch.float64, device=dev)
+        if centers.shape[1] != components.shape[0] or not torch.isfinite(centers).all():
+            raise ValueError("Centroids are non-finite or do not match the projection dimension.")
+        scale = float(torch.linalg.vector_norm(centers, dim=1).max())
+        tie_bound = 8 * centers.shape[1] * float(np.finfo(np.float64).eps) * scale
+    projected = np.empty((len(reps), components.shape[0]), dtype=np.float32)
+    labels = np.empty(len(reps), dtype=np.int32) if centers is not None else None
+    for start in range(0, len(reps), batch_size):
+        stop = min(start + batch_size, len(reps))
+        x = torch.as_tensor(np.ascontiguousarray(reps[start:stop]), dtype=torch.float64, device=dev)
+        x = torch.nn.functional.normalize(x.reshape(len(x), n_blocks, -1), dim=2, eps=1e-12).reshape(len(x), -1)
+        z = torch.nn.functional.normalize((x - mean) @ components.T, dim=1, eps=1e-12)
+        if centers is not None and labels is not None:
+            scores = z @ centers.T
+            tied = scores >= scores.max(dim=1, keepdim=True).values - tie_bound
+            labels[start:stop] = tied.to(torch.int32).argmax(dim=1).cpu().numpy()
+        projected[start:stop] = z.cpu().numpy()
+    return projected, labels
 
 
 def _nearest(z: NDArray[np.float32], centroids: NDArray[np.float32]) -> NDArray[np.int32]:

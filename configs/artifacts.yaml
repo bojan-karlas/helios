@@ -314,10 +314,17 @@ artifacts:
     path: morphology/fold={fold}
     role: models
   model_morphology_clustering:
-    title: Pooled Morphology Clustering Bundle
+    title: Shared Morphology Clustering Bundle
     key: []
     format: bundle
     path: morphology/clustering
+    role: models
+  model_morphology_base_clustering:
+    title: Consensus Base Clustering Checkpoint
+    key:
+    - fold
+    format: bundle
+    path: morphology/clustering/base-clustering/fold={fold}
     role: models
   model_fusion:
     title: HELIOS Risk Model

@@ -191,3 +191,94 @@ def test_pooled_prediction_reproduces_training_presence(cohort: dict, tmp_path: 
     expected = clustering.presence.set_index("image_id").sort_index()
     pd.testing.assert_frame_equal(presence.set_index("image_id").sort_index()[expected.columns], expected)
     assert risk["risk_score"].between(0.0, 1.0).all()
+
+
+def test_precise_assignment_ignores_batching_order_and_breaks_ties_low() -> None:
+    from helios.components.morphology import project_and_assign
+
+    rng = np.random.default_rng(0)
+    reps = rng.normal(size=(300, 6)).astype(np.float32)
+    mean = reps.mean(axis=0)
+    components = np.linalg.svd(reps - mean, full_matrices=False)[2][:3].astype(np.float32)
+    centroids = rng.normal(size=(5, 3)).astype(np.float32)
+    centroids /= np.linalg.norm(centroids, axis=1, keepdims=True)
+    centroids = np.concatenate([centroids, centroids[[2]]])  # centroid 5 duplicates centroid 2
+
+    z, labels = project_and_assign(reps, mean, components, 2, centroids, batch_size=64)
+    z_rev, labels_rev = project_and_assign(np.asfortranarray(reps[::-1]), mean, components, 2, centroids, batch_size=7)
+
+    np.testing.assert_array_equal(labels, labels_rev[::-1])
+    np.testing.assert_allclose(z, z_rev[::-1], atol=1e-7, rtol=0)
+    assert 2 in labels and 5 not in labels
+
+
+def test_consensus_kmeans_ignores_fold_cluster_numbering() -> None:
+    from sklearn.metrics import adjusted_rand_score
+
+    from helios.components.morphology_consensus import fit_consensus_kmeans
+
+    rng = np.random.default_rng(0)
+    truth = rng.integers(0, 3, size=500)
+    labels = np.column_stack([np.where(rng.random(500) < 0.9, truth, rng.integers(0, 3, 500)) for _ in range(3)])
+    renamed = labels.copy()
+    renamed[:, 1] = np.array([2, 0, 1])[labels[:, 1]]
+    renamed[:, 2] = renamed[:, 2] + 1  # an unused community 0 in the last fold
+
+    first = fit_consensus_kmeans(labels.astype(np.int32), [3, 3, 3], k=3, n_init=10, seed=0)
+    second = fit_consensus_kmeans(renamed.astype(np.int32), [3, 3, 4], k=3, n_init=10, seed=0)
+
+    assert adjusted_rand_score(first.predict(labels), second.predict(renamed)) == 1.0
+    with pytest.raises(ValueError, match="outside"):
+        second.predict(np.array([[0, 0, 4]], dtype=np.int32))
+
+
+@pytest.mark.parametrize(("counts", "expected"), [([3, 4, 6], 4), ([3, 4], 4)])
+def test_automatic_consensus_k_takes_the_median_fold_cluster_count(counts: list[int], expected: int) -> None:
+    from helios.components.morphology_consensus import resolve_consensus_k
+
+    labels = np.column_stack([np.arange(12) % count for count in counts]).astype(np.int32)
+    assert resolve_consensus_k(0, labels) == expected
+    assert resolve_consensus_k(7, labels) == 7
+
+
+def test_consensus_prediction_reproduces_training_labels_and_presence(cohort: dict, tmp_path: Path) -> None:
+    from helios.components.morphology import fit_clustering, train_risk_model
+    from helios.components.morphology_consensus import (
+        FoldClusteringCheckpoint,
+        assign_fold_clusters,
+        fit_consensus_clustering,
+    )
+    from helios.data.bundle import load_bundle, save_bundle
+
+    second = {}
+    for image_id, path in cohort["paths"].items():
+        with h5py.File(path, "r") as h:
+            embeddings = h["embeddings"][()]
+        second[image_id] = tmp_path / "block2" / f"{image_id}.hdf5"
+        _write_embeddings(second[image_id], -embeddings + np.random.default_rng(1).normal(0, 0.05, embeddings.shape))
+    blocks = [cohort["paths"], second]
+    checkpoints = []
+    for fold, paths in enumerate(blocks):
+        model = fit_clustering(
+            {i: [p] for i, p in paths.items()}, cohort["attention"], n_pca=8, k_micro=6, k_neighbors=3,
+            kmeans_threads=1, seed=fold,
+        )
+        checkpoints.append(FoldClusteringCheckpoint(
+            clustering=model,
+            assignments=assign_fold_clusters(model, paths, cohort["attention"], attention_cutoff=0.8),
+        ))
+    clustering, k = fit_consensus_clustering(
+        checkpoints, {i: [p, second[i]] for i, p in cohort["paths"].items()}, cohort["attention"],
+        embedding_folds=[0, 1], n_pca=8, consensus_kmeans_k=0, seed=0,
+    )
+    clustering = load_bundle(save_bundle(clustering, tmp_path / "bundle"))
+    model = train_risk_model(clustering.presence, cohort["labels"], seed=0)
+
+    tile_clusters, presence, _risk = infer_morphology(
+        {0: model, 1: model}, {0: cohort["paths"], 1: second}, {0: cohort["attention"], 1: cohort["attention"]},
+        splits=None, clustering=clustering,
+    )
+
+    assert len(tile_clusters) == N_SLIDES * N_TILES and tile_clusters["cluster"].between(0, k - 1).all()
+    expected = clustering.presence.set_index("image_id").sort_index()
+    pd.testing.assert_frame_equal(presence.set_index("image_id").sort_index()[expected.columns], expected)

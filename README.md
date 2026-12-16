@@ -530,7 +530,9 @@ They are released on completion or failure, not kept as named actors between
 commands. Independent training folds run as Ray tasks: one GPU per MIL fold
 when available, and CPU reservations for concept and risk folds. Morphology
 reserves one GPU (with `--device cuda`) for the pooled clustering, or for each
-fold with `--cluster-fit-mode foldwise`; pooled risk-model folds use CPUs.
+fold with `--cluster-fit-mode foldwise`; `--cluster-fit-mode consensus` reserves
+one per fold clustering and one for combining them. Risk-model folds over a
+shared (pooled or consensus) clustering use CPUs.
 Risk kinds retain their dependency ordering. Existing-output skips, provenance,
 and whole-cohort prediction reductions are unchanged. Explicit parallelism also
 applies when only one work unit is selected.

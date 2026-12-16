@@ -499,9 +499,20 @@ artifacts:
 
   - id: model_morphology_clustering
     role: models
-    title: Pooled Morphology Clustering Bundle
+    title: Shared Morphology Clustering Bundle
     path: morphology/clustering
-    description: PCA + Leiden clustering shared by every fold (pooled fit mode), with its training slides' presence.
+    description: >-
+      Clustering shared by every fold, with its training slides' presence: PCA + Leiden over the concatenated
+      fold embeddings (pooled fit mode), or the consensus of the fold clusterings (consensus fit mode).
+
+  - id: model_morphology_base_clustering
+    role: models
+    title: Consensus Base Clustering Checkpoint
+    key: [fold]
+    path: morphology/clustering/base-clustering/fold={fold}
+    description: >-
+      One fold model's PCA + Leiden clustering of the shared selected tiles, with their labels (consensus fit
+      mode). Inputs to the consensus clustering; not needed for prediction.
 
   - id: model_fusion
     role: models

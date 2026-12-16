@@ -32,6 +32,9 @@ fit:
   morphology:
     attention_cutoff: 0.8
     cluster_fit_mode: pooled
+    consensus_kmeans_k: 0
+    consensus_kmeans_n_init: 10
+    consensus_method: kmeans
     device: cuda
     estimator: random_forest
     k_micro: 3000

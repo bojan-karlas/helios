@@ -169,7 +169,7 @@ def test_morphology_settings_mismatch_requires_overwrite(tmp_path: Path) -> None
         morphology.fit_morphology(datasets=[root], dirs=dirs, resolution=0.5, **MORPHOLOGY_TEST_SETTINGS)
 
 
-@pytest.mark.parametrize("mode", ["pooled", "foldwise"])
+@pytest.mark.parametrize("mode", ["pooled", "foldwise", "consensus"])
 def test_morphology_estimator_overwrite_keeps_clustering(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
 ) -> None:
@@ -187,9 +187,77 @@ def test_morphology_estimator_overwrite_keeps_clustering(
 
     monkeypatch.setattr(morphology, "fit_clustering", no_reclustering)
     monkeypatch.setattr(morphology, "train_morphology", no_reclustering)
+    monkeypatch.setattr(morphology, "assign_fold_clusters", no_reclustering)
+    monkeypatch.setattr(morphology, "fit_consensus_clustering", no_reclustering)
     morphology.fit_morphology(
         datasets=[root], dirs=dirs, cluster_fit_mode=mode, estimator="logreg_l2", overwrite=True,
         **MORPHOLOGY_TEST_SETTINGS,
     )
     saved = [load_bundle(tmp_path / "out" / "models" / "morphology" / f"fold={fold}") for fold in (0, 1)]
     assert {model.estimator_name for model in saved} == {"logreg_l2"}
+
+
+def test_consensus_morphology_checkpoints_fold_clusterings_and_predicts(tmp_path: Path) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+
+    clustering = store.read("model_morphology_clustering")
+    base = [store.read("model_morphology_base_clustering", fold=fold) for fold in (0, 1)]
+    assert store.path("model_morphology_base_clustering", fold=0).parent.parent == store.path(
+        "model_morphology_clustering")
+    assert [b.clustering.embedding_folds for b in base] == [[0], [1]]
+    assert clustering.embedding_folds == [0, 1]
+    assert all(store.read("model_morphology", fold=fold).clustering is None for fold in (0, 1))
+
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+    risk = store.read("patch_morphology_risk_score")
+    assert len(risk) == 8 and risk["risk_score"].notna().all()
+    tiles = store.read("tile_clusters", image_id=risk["image_id"].iloc[0])
+    assert len(tiles) == 20 and tiles["cluster"].between(0, len(clustering.valid_clusters) - 1).all()
+
+
+def test_consensus_settings_change_reuses_fold_clusterings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    with pytest.raises(Exception, match="consensus_kmeans_k"):
+        morphology.fit_morphology(
+            datasets=[root], dirs=dirs, cluster_fit_mode="consensus", consensus_kmeans_k=2, **MORPHOLOGY_TEST_SETTINGS,
+        )
+
+    def no_refit(*args, **kwargs):
+        raise AssertionError("a fold clustering was refit or reassigned")
+
+    monkeypatch.setattr(morphology, "fit_clustering", no_refit)
+    monkeypatch.setattr(morphology, "assign_fold_clusters", no_refit)
+    morphology.fit_morphology(
+        datasets=[root], dirs=dirs, cluster_fit_mode="consensus", consensus_kmeans_k=2, overwrite=True,
+        **MORPHOLOGY_TEST_SETTINGS,
+    )
+    assert len(store.read("model_morphology_clustering").valid_clusters) == 2
+
+
+def test_consensus_reassigns_fold_clusterings_when_selection_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    before = store.read("model_morphology_clustering")
+    image_id = store.read("image_metadata")["image_id"].iloc[0]
+    for fold in (0, 1):
+        attention = store.read("patch_attention", fold=fold, image_id=image_id)
+        store.write("patch_attention", attention.assign(attention=attention["attention"].to_numpy()[::-1]),
+                    fold=fold, image_id=image_id)
+
+    def no_refit(*args, **kwargs):
+        raise AssertionError("a fold clustering was refit")
+
+    monkeypatch.setattr(morphology, "fit_clustering", no_refit)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+
+    after = store.read("model_morphology_clustering")
+    assert not after.presence.equals(before.presence)
+    expected = after.presence.set_index("image_id")
+    for fold in (0, 1):
+        assert set(store.read("model_morphology_base_clustering", fold=fold).assignments["image_id"]) == set(
+            expected.index)
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")

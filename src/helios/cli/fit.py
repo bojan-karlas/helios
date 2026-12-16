@@ -229,7 +229,20 @@ def morphology(
     output_dir: Path | None = OUTPUT_DIR,
     cluster_fit_mode: str | None = typer.Option(
         None, "--cluster-fit-mode",
-        help="pooled: one clustering over all folds' embeddings concatenated; foldwise: one clustering per fold.",
+        help=(
+            "pooled: one clustering over all folds' embeddings concatenated; foldwise: one clustering per fold; "
+            "consensus: one clustering per fold's embeddings over the same tiles, combined into one."
+        ),
+    ),
+    consensus_method: str | None = typer.Option(
+        None, "--consensus-method", help="How consensus mode combines the fold clusterings (kmeans)."
+    ),
+    consensus_kmeans_k: int | None = typer.Option(
+        None, "--consensus-kmeans-k",
+        help="Consensus cluster count; 0 takes the median of the fold clusterings' cluster counts.",
+    ),
+    consensus_kmeans_n_init: int | None = typer.Option(
+        None, "--consensus-kmeans-n-init", help="Consensus k-means initializations."
     ),
     target: str | None = typer.Option(None, "--target", help="Outcome column to train against."),
     attention_cutoff: float | None = typer.Option(
@@ -269,6 +282,9 @@ def morphology(
     )
     overrides = {
         "cluster_fit_mode": cluster_fit_mode,
+        "consensus_method": consensus_method,
+        "consensus_kmeans_k": consensus_kmeans_k,
+        "consensus_kmeans_n_init": consensus_kmeans_n_init,
         "target": target,
         "attention_cutoff": attention_cutoff,
         "n_pca": n_pca,
