@@ -19,7 +19,9 @@ Each stage's keyword parameters with defaults are the single source of truth for
 its configuration: ``scripts/gen_configs.py`` introspects them to generate
 ``configs/default.yaml`` (run ``make configs`` after changing a default).
 Framework seams (``datasets``, ``dirs``, ``parallel``, ``image_ids``, ``overwrite``,
-``progress``) are runtime arguments, not config keys.
+``progress``) and per-dataset or per-invocation arguments (``import_from``,
+``dataset_id``, ``dataset_name``, ``required``) are runtime arguments, not config
+keys.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from helios.stages import (
     cell_features,
     cells,
     concept,
+    initialize,
     mil,
     morphology,
     report,
@@ -43,6 +46,7 @@ from helios.stages import (
 #: Registry of runnable stages: ``verb -> noun -> stage function``.
 STAGES: dict[str, dict[str, Callable[..., None]]] = {
     "prep": {
+        "initialize": initialize.prep_initialize,
         "splits": splits.prep_splits,
         "thumbnails": thumbnails.prep_thumbnails,
         "tiles": tiles.prep_tiles,
@@ -74,6 +78,7 @@ __all__ = [
     "cell_features",
     "cells",
     "concept",
+    "initialize",
     "mil",
     "morphology",
     "report",

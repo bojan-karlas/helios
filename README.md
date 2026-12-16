@@ -316,14 +316,71 @@ datasets; its name is separate from their IDs. Existing original-only stage
 calls remain usable without a descriptor; dataset checks and augmentation
 preparation/selection require it.
 
+### Initializing a cohort
+
+`helios prep initialize` creates whatever a cohort root is missing and checks
+what it already has. It is also the first step of bare `helios prep`. It never
+overwrites a file: existing metadata, descriptors, and slides are kept as they
+are, so you can edit the generated files and rerun safely.
+
+```bash
+# Generate metadata for a cohort root that already has wsi/
+helios prep initialize --dataset /data/my_cohort
+
+# Build a new cohort root from a folder of slides elsewhere
+helios prep initialize --dataset /data/my_cohort --import-from /data/raw_slides
+```
+
+`--import-from` takes either a plain folder of slides, whose whole tree
+(including companion files and subdirectories) is imported into `wsi/`, or a
+cohort root, whose `wsi/` tree, `metadata/image_metadata.csv`, and
+`dataset.yaml` are imported. A copied `dataset.yaml` keeps its `id`, so both
+directories count as the same physical dataset (for example when selecting
+augmentations). Files are copied by default; `--symlink` links them instead.
+The source is never modified. Imports are resumable: files already present
+are skipped, and a destination that differs from its source is an error.
+`--import-from` requires exactly one dataset.
+
+When metadata has to be generated, the CSV contains `image_id`, `image_mpp`,
+`image_width`, `image_height`, and `image_magnification`. The image ID is the
+filename stem; dimensions and available scanner metadata are read from each
+slide, and unknown values are left blank. TIFF inputs have dimensions
+extracted, but `image_mpp` is left blank and must be provided before tiling.
+Slide headers are only read when metadata is generated.
+
+Existing (or imported) metadata is checked against the slide files: a row
+without a slide is an error (limited to rows selected by the cohort filter),
+and slides without a row are reported as a warning, since they are not
+processed. A cohort root with metadata but no `wsi/` directory is accepted with
+a warning, so cohorts with only preprocessed artifacts keep working.
+
+Patient IDs are not inferred unless a regex is explicitly supplied. It must
+include a named `patient_id` capture group, and it must match every slide
+when metadata is generated. For existing metadata, the regex is only checked:
+a missing `patient_id` column is an error, and differing values are reported.
+
+```bash
+helios prep initialize --dataset /data/my_cohort \
+  --patient-id-regex '(?P<patient_id>\d+)(?=[ .-])'
+```
+
+Use `--create-dataset-yaml` to create an editable descriptor scaffold when none
+exists or is imported. Its `id` and `name` default to the cohort directory name;
+`--dataset-id` and `--dataset-name` override those values.
+
+`symlink`, `patient_id_regex`, and `create_dataset_yaml` can also be set in a
+`--config` file under `prep.initialize`, which is how bare `helios prep` picks
+them up. Bare `helios prep` accepts `--import-from` directly.
+
 `image_metadata.csv` needs, at minimum:
 
 - **`image_id`** -- matches the WSI filename stem (e.g.
   `DEMO-SKCM-P00001-S01-B1-I1`).
-- **Tiling fields** -- `image_mpp`, `image_width`, `image_height`,
-  `image_magnification`.
-- **`patient_id`** -- the cross-validation grouping key (splits are patient-level
-  to prevent leakage).
+- **Tiling fields** -- `image_mpp`, `image_width`, `image_height`, and
+  `image_magnification` when available. Tiling needs valid resolution
+  information; TIFF inputs require explicit `image_mpp`.
+- **`patient_id`** -- required when generating patient-grouped CV splits;
+  optional for inference-only cohorts.
 - **Branch labels** -- only for the branches you actually train: recurrence
   targets (`disease_pfs_recurred*`), pathological concepts (`path_thickness`,
   `path_ulceration_present`, …), staging (`path_stage*`), and clinical
@@ -345,14 +402,17 @@ browsable live with `helios --help` (and `helios <verb> --help`,
 
 | Verb | Nouns |
 | --- | --- |
-| `prep` | `splits`, `thumbnails`, `tiles`, `augment`, `tile-features`, `cells`, `cell-features` |
+| `prep` | `initialize`, `splits`, `thumbnails`, `tiles`, `augment`, `tile-features`, `cells`, `cell-features` |
 | `fit` | `mil`, `concept`, `morphology`, `risk` |
 | `predict` | `mil`, `concept`, `morphology`, `risk` |
 | `report` | *(single command)* |
 | `list` | `augmentations` |
 
-Bare `helios prep --dataset ...` runs every prep noun in order -- handy for
-prepping a fresh cohort end-to-end.
+Bare `helios prep --dataset ...` runs every prep noun in order, starting with
+`initialize` -- handy for prepping a fresh cohort end-to-end. In bare prep,
+`splits` is optional: it is skipped with a warning when the metadata lacks its
+grouping or stratification columns (for example, an unlabeled inference
+cohort). An explicit `helios prep splits` still fails in that case.
 
 Under the hood the package is organized in three layers:
 
@@ -533,9 +593,17 @@ reserves one GPU (with `--device cuda`) for the pooled clustering, or for each
 fold with `--cluster-fit-mode foldwise`; `--cluster-fit-mode consensus` reserves
 one per fold clustering and one for combining them. Risk-model folds over a
 shared (pooled or consensus) clustering use CPUs.
-Risk kinds retain their dependency ordering. Existing-output skips, provenance,
-and whole-cohort prediction reductions are unchanged. Explicit parallelism also
+Risk kinds retain their dependency ordering, and whole-cohort prediction
+reductions are unchanged. Explicit parallelism also
 applies when only one work unit is selected.
+
+Consensus fold checkpoints record SHA-256 identities for their input embeddings.
+Morphology prediction records model, embedding, attention, split and selection
+identities alongside its outputs; existing predictions without matching
+provenance require `--overwrite`. Checking these identities reads the input
+files and can take significant time for large embedding collections. An adopted
+historical checkpoint is bound to the current inputs on first use; earlier input
+changes cannot be verified from that checkpoint.
 
 Python stages accept `dirs=StorageDirs(...)`, including `output_dir`.
 Old `*-root` CLI flags are not aliases. Augmentation's explicit destination

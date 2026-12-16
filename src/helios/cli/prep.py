@@ -1,10 +1,11 @@
 """``helios prep <noun>`` -- derive data artifacts (no model fitting).
 
-Bare ``helios prep`` runs every prep noun in order (splits → thumbnails → tiles →
-augment → tile-features → cells → cell-features) using config/default parameters;
-a noun runs just that stage with its own flags. Each command resolves effective
-parameters (defaults + ``--config`` + flags), builds a console Progress, and
-calls the importable stage function.
+Bare ``helios prep`` runs every prep noun in order (initialize -> splits ->
+thumbnails -> tiles -> augment -> tile-features -> cells -> cell-features) using
+config/default parameters; ``splits`` is skipped when the metadata cannot
+support it. A noun runs just that stage with its own flags. Each command
+resolves effective parameters (defaults + ``--config`` + flags), builds a
+console Progress, and calls the importable stage function.
 """
 from __future__ import annotations
 
@@ -37,12 +38,19 @@ _DATASET_GROUP = typer.Option(
 )
 _CONFIG = typer.Option(None, "--config", "-c", help="Override config YAML.")
 _OVERWRITE = typer.Option(False, "--overwrite", help="Re-derive even if outputs exist.")
+_IMPORT_FROM = typer.Option(
+    None,
+    "--import-from",
+    help="Import slides into the dataset's wsi/ from this directory (a cohort root also supplies its metadata "
+    "and dataset.yaml). Requires exactly one dataset.",
+)
 
 
 @prep_app.callback(invoke_without_command=True)
 def prep_all(
     ctx: typer.Context,
     dataset: list[str] = _DATASET_GROUP,
+    import_from: Path | None = _IMPORT_FROM,
     preprocessing_dir: Path | None = PREPROCESSING_DIR,
     models_dir: Path | None = MODELS_DIR,
     results_dir: Path | None = RESULTS_DIR,
@@ -54,7 +62,11 @@ def prep_all(
     config: Path | None = _CONFIG,
     overwrite: bool = _OVERWRITE,
 ) -> None:
-    """Run every prep stage in order (deployment-style full prep for a cohort)."""
+    """Run every prep stage in order, starting with cohort initialization.
+
+    ``splits`` is skipped with a warning when the metadata lacks its grouping or
+    stratification columns (e.g. an unlabeled inference cohort).
+    """
     if ctx.invoked_subcommand is not None:
         return
     if not dataset:
@@ -81,13 +93,77 @@ def prep_all(
             "its stages exchange saved artifacts. --output-dir does not select preprocessing storage."
         )
     progress = invocation.progress()
+    runtime_args: dict[str, dict[str, object]] = {
+        "initialize": {"import_from": import_from},
+        "splits": {"required": False},
+    }
     for noun, stage in STAGES["prep"].items():
         params = load_stage_params("prep", noun, config_path=config)
         stage(
             datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel,
-            overwrite=overwrite, progress=progress, **params,
+            overwrite=overwrite, progress=progress, **params, **runtime_args.get(noun, {}),
         )
     typer.echo("prep: done")
+
+
+@prep_app.command("initialize")
+def initialize(
+    dataset: list[str] = _DATASET,
+    import_from: Path | None = _IMPORT_FROM,
+    symlink: bool = typer.Option(False, "--symlink", help="Symlink imported files instead of copying them."),
+    patient_id_regex: str | None = typer.Option(
+        None,
+        "--patient-id-regex",
+        help="Regex over each filename stem with a named (?P<patient_id>...) group; fills patient_id when "
+        "metadata is generated.",
+    ),
+    create_dataset_yaml: bool = typer.Option(
+        False, "--create-dataset-yaml", help="Create a minimal dataset.yaml when none exists or is imported."
+    ),
+    dataset_id: str | None = typer.Option(None, "--dataset-id", help="Created descriptor ID (default: dir name)."),
+    dataset_name: str | None = typer.Option(
+        None, "--dataset-name", help="Created descriptor name (default: dir name)."
+    ),
+    preprocessing_dir: Path | None = PREPROCESSING_DIR,
+    models_dir: Path | None = MODELS_DIR,
+    results_dir: Path | None = RESULTS_DIR,
+    logs_dir: Path | None = LOGS_DIR,
+    run_tag: str | None = RUN_TAG,
+    ray_address: str | None = RAY_ADDRESS,
+    max_cpus: int | None = MAX_CPUS,
+    output_dir: Path | None = OUTPUT_DIR,
+    config: Path | None = _CONFIG,
+) -> None:
+    """Create missing cohort files: import slides, generate metadata, scaffold dataset.yaml.
+
+    Existing metadata, descriptors and slide files are never overwritten.
+    """
+    from helios.config.stage_config import load_stage_params
+    from helios.stages.initialize import prep_initialize
+
+    invocation = prepare_invocation(
+        dataset,
+        preprocessing_dir=preprocessing_dir,
+        models_dir=models_dir,
+        results_dir=results_dir,
+        ray_address=ray_address,
+        max_cpus=max_cpus,
+        logs_dir=logs_dir,
+        run_tag=run_tag, output_dir=output_dir,
+    )
+    overrides = {
+        "symlink": True if symlink else None,
+        "patient_id_regex": patient_id_regex,
+        "create_dataset_yaml": True if create_dataset_yaml else None,
+    }
+    params = load_stage_params("prep", "initialize", config_path=config, overrides=overrides)
+    prep_initialize(
+        datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel,
+        progress=invocation.progress(),
+        import_from=import_from, dataset_id=dataset_id, dataset_name=dataset_name,
+        **params,
+    )
+    typer.echo("prep initialize: done")
 
 
 @prep_app.command("splits")

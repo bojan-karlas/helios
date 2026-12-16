@@ -60,6 +60,15 @@ def test_bare_default_and_explicit_paths_are_exact(tmp_path):
     assert resolve_splits_path(ds, explicit) == explicit.splits_file
 
 
+def test_missing_split_columns_fail_explicitly_and_skip_when_optional(tmp_path):
+    ds = ResolvedDataset(make_cohort(tmp_path / "source", n_images=4))
+    dirs = StorageDirs(preprocessing_dir=tmp_path / "pre")
+    with pytest.raises(ValueError, match=r"no \['missing_label'\] column"):
+        prep_splits(datasets=[ds], dirs=dirs, stratify_by=["missing_label"])
+    prep_splits(datasets=[ds], dirs=dirs, stratify_by=["missing_label"], required=False)
+    assert not (tmp_path / "pre" / "splits.csv").exists()
+
+
 @pytest.mark.parametrize("as_store", [False, True])
 def test_missing_explicit_cli_path_never_falls_back(tmp_path, as_store):
     ds = ResolvedDataset(make_cohort(tmp_path / "source"))
@@ -195,6 +204,7 @@ def test_every_output_command_exposes_overwrite_not_force():
             command = [verb] if verb == "report" else [verb, noun]
             result = runner.invoke(app, command + ["--help"])
             assert result.exit_code == 0
-            assert "overwrite" in result.output
             assert "--force" not in result.output
+            if (verb, noun) != ("prep", "initialize"):  # it never replaces source files
+                assert "overwrite" in result.output
     assert "overwrite" in runner.invoke(app, ["prep", "--help"]).output

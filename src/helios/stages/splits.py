@@ -42,6 +42,7 @@ def prep_splits(
     stratify_by: list[str] = DEFAULT_STRATIFY_BY,
     group_by: str | None = DEFAULT_GROUP_BY,
     seed: int = DEFAULT_SEED,
+    required: bool = True,
     overwrite: bool = False,
     progress: Progress = DEFAULT_PROGRESS,
 ) -> None:
@@ -49,6 +50,9 @@ def prep_splits(
 
     GRAIN CONTRACT: one logical cohort per work unit; constituent metadata tables
     are pooled when ``datasets`` resolves to a named multi-dataset cohort.
+    A cohort whose metadata lacks the ``group_by`` or ``stratify_by`` columns
+    raises, unless ``required`` is false (bare ``helios prep``), in which case it
+    is skipped with a warning and no folds are created.
     """
     resolved = resolve_datasets(datasets, dirs=dirs)
 
@@ -101,6 +105,18 @@ def prep_splits(
             keep = set(select_image_ids(ds, store, None))
             frames.append(meta[meta["image_id"].astype(str).isin(keep)])
         pooled_meta = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        needed = ([group_by] if group_by else []) + list(stratify_by or [])
+        missing = [column for column in needed if column not in pooled_meta.columns]
+        if missing and len(pooled_meta):
+            message = f"splits {label}: image metadata has no {missing} column(s)"
+            if required:
+                raise ValueError(f"{message}; set --group-by/--stratify-by to existing columns.")
+            warning = f"skip {message}; no cross-validation folds were created."
+            if progress.enabled:
+                progress.log(warning, level=logging.WARNING)
+            else:
+                logging.getLogger("helios").warning(warning)
+            continue
         splits = generate_splits(
             pooled_meta,
             n_folds=n_folds,

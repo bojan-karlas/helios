@@ -107,6 +107,10 @@ prep:
   cells:
     device: cuda
     patch_px: 64
+  initialize:
+    create_dataset_yaml: false
+    patient_id_regex: null
+    symlink: false
   splits:
     group_by: patient_id
     n_folds: 5

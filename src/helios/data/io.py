@@ -73,7 +73,7 @@ def read(path: str | Path, fmt: str) -> Any:
     path = Path(path)
     base = fmt.split("/")[0]  # e.g. "svs/tiff/ndpi" -> "svs"
     if base == "csv":
-        return pd.read_csv(path)
+        return pd.read_csv(path, dtype={"image_id": "string", "patient_id": "string"})
     if base == "parquet":
         return pd.read_parquet(path)
     if base == "json":

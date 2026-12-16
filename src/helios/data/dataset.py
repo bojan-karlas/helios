@@ -40,6 +40,11 @@ def wsi_image_id(path: Path) -> str:
     return path.stem
 
 
+def read_image_metadata(path: str | Path) -> pd.DataFrame:
+    """Read metadata while preserving image and patient identifiers as strings."""
+    return pd.read_csv(path, dtype={IMAGE_ID: "string", "patient_id": "string"})
+
+
 def wsi_files(root: Path) -> Iterator[Path]:
     """Yield WSI-tree files without descending into directories named _ignore."""
     def scan_error(error: OSError) -> None:
@@ -110,7 +115,7 @@ class Dataset:
     @cached_property
     def image_metadata(self) -> pd.DataFrame:
         """The cohort's ``image_metadata.csv`` (one row per ``image_id``)."""
-        return pd.read_csv(self.image_metadata_path)
+        return read_image_metadata(self.image_metadata_path)
 
     @cached_property
     def image_ids(self) -> list[str]:

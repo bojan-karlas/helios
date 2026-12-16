@@ -10,6 +10,8 @@ The config mirrors the CLI shape: ``{verb: {noun: {param: default}}}``.
 
 Framework seams are runtime arguments, not configuration, and are excluded:
 ``datasets``, ``dirs``, ``parallel``, ``image_ids``, ``overwrite``, ``progress``.
+So are arguments that describe one dataset or one invocation rather than a
+reusable setting: ``import_from``, ``dataset_id``, ``dataset_name``, ``required``.
 """
 from __future__ import annotations
 
@@ -21,7 +23,10 @@ from helios.stages import STAGES
 
 #: Parameters that are runtime seams, never emitted to config.
 RUNTIME_PARAMS = frozenset(
-    {"datasets", "dirs", "parallel", "image_ids", "overwrite", "progress"}
+    {
+        "datasets", "dirs", "parallel", "image_ids", "overwrite", "progress",
+        "import_from", "dataset_id", "dataset_name", "required",
+    }
 )
 
 

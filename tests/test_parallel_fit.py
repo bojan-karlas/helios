@@ -261,3 +261,96 @@ def test_consensus_reassigns_fold_clusterings_when_selection_changes(
         assert set(store.read("model_morphology_base_clustering", fold=fold).assignments["image_id"]) == set(
             expected.index)
     morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+
+
+def test_consensus_rejects_changed_embedding_with_same_tile_keys(tmp_path: Path) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    image_id = store.read("image_metadata")["image_id"].iloc[0]
+    embeddings = store.read("aligned_patch_embeddings", fold=0, image_id=image_id)["embeddings"]
+    store.write("aligned_patch_embeddings", {"embeddings": embeddings + 0.1}, fold=0, image_id=image_id)
+
+    with pytest.raises(Exception, match="embedding inputs changed"):
+        morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+
+
+def test_morphology_prediction_skip_checks_dependencies(tmp_path: Path) -> None:
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+
+    with pytest.raises(ValueError, match="dependencies changed"):
+        morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu", attention_cutoff=0.5)
+
+    image_id = store.read("image_metadata")["image_id"].iloc[0]
+    attention = store.read("patch_attention", fold=0, image_id=image_id)
+    attention["attention"] *= 2
+    store.write("patch_attention", attention, fold=0, image_id=image_id)
+    with pytest.raises(ValueError, match="dependencies changed"):
+        morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+
+
+def test_morphology_prediction_rejects_changed_risk_model(tmp_path: Path) -> None:
+    root, dirs, _store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+    morphology.fit_morphology(
+        datasets=[root], dirs=dirs, cluster_fit_mode="consensus", estimator="logreg_l2", overwrite=True,
+        **MORPHOLOGY_TEST_SETTINGS,
+    )
+    with pytest.raises(ValueError, match="dependencies changed"):
+        morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+
+
+def test_morphology_prediction_rejects_stale_risk_even_with_existing_results(tmp_path: Path) -> None:
+    from helios.data.bundle import save_bundle
+
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+    path = store.path("model_morphology_clustering")
+    clustering = store.read("model_morphology_clustering")
+    clustering.attention_cutoff = 0.7
+    save_bundle(clustering, path)
+
+    with pytest.raises(ValueError, match="another shared clustering"):
+        morphology.predict_morphology(datasets=[root], dirs=dirs, device="cpu")
+
+
+def test_adopted_checkpoint_records_input_baseline_without_reclustering(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    manifest_path = store.path("model_morphology_base_clustering", fold=0) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["provenance"]["embedding_inputs"]
+    manifest["provenance"]["adopted_from"] = "historical checkpoint"
+    manifest_path.write_text(json.dumps(manifest))
+
+    def no_refit(*args, **kwargs):
+        raise AssertionError("the clustering was refit")
+
+    monkeypatch.setattr(morphology, "fit_clustering", no_refit)
+    monkeypatch.setattr(morphology, "assign_fold_clusters", no_refit)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    provenance = json.loads(manifest_path.read_text())["provenance"]
+    assert provenance["embedding_inputs"]
+    assert provenance["embedding_provenance_origin"] == "adopted_current_inputs"
+
+
+def test_consensus_refits_risk_when_training_labels_change(tmp_path: Path) -> None:
+    import json
+
+    root, dirs, store = _cv_morphology_cohort(tmp_path)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    path = store.path("model_morphology", fold=0) / "manifest.json"
+    before = json.loads(path.read_text())["provenance"]["risk_inputs"]
+    meta = store.read("image_metadata")
+    meta["disease_pfs_recurred_5yfu"] = ~meta["disease_pfs_recurred_5yfu"].astype(bool)
+    meta.to_csv(store.path("image_metadata"), index=False)
+    morphology.fit_morphology(datasets=[root], dirs=dirs, cluster_fit_mode="consensus", **MORPHOLOGY_TEST_SETTINGS)
+    assert json.loads(path.read_text())["provenance"]["risk_inputs"] != before

@@ -154,6 +154,9 @@ def resolve_datasets(
         if overrides.preprocessing_dir is not None:
             ids: set[str] = set()
             for ds in resolved:
+                # Metadata may not exist yet; prep initialize creates it and later stages re-check.
+                if not ds.dataset().image_metadata_path.is_file():
+                    continue
                 selected = select_image_ids(ds, cohort_store(ds), None)
                 duplicates = ids.intersection(selected)
                 if duplicates:

@@ -14,6 +14,7 @@ the morphology risk score, reducing the fold models internally.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from functools import partial
@@ -44,7 +45,7 @@ from helios.components.morphology_consensus import (
 )
 from helios.data.bundle import MANIFEST_NAME, MODEL_NAME, load_bundle
 from helios.data.cohort import ResolvedDataset
-from helios.data.io import ArtifactStore
+from helios.data.io import ArtifactStore, write
 from helios.progress import DEFAULT_PROGRESS, Progress
 from helios.stages._ray import gpu_reservation
 from helios.stages._runtime import (
@@ -63,6 +64,7 @@ from helios.stages._runtime import (
     tag_dataset,
     train_ids,
 )
+from helios.utils.digests import sha256_file
 
 # -- configurable defaults (source of truth for configs/default.yaml) ----------
 ClusterFitMode = Literal["pooled", "foldwise", "consensus"]
@@ -100,6 +102,7 @@ RISK_KEYS: tuple[str, ...] = ("target", "significance_alpha", "estimator", "seed
 #: Manifest provenance keys recording which saved bundles a model was fit from.
 FOLD_CLUSTERINGS_PROVENANCE = "fold_clusterings"
 CLUSTERING_PROVENANCE = "clustering"
+EMBEDDINGS_PROVENANCE = "embedding_inputs"
 
 
 def fit_morphology(
@@ -142,9 +145,9 @@ def fit_morphology(
 
     Saved models whose settings match are skipped; a mismatch is an error
     unless ``overwrite``, which refits the risk models and refits a clustering
-    only when its own settings changed. A saved fold clustering whose labelled
-    tiles differ from the current selection is reassigned, not refit. Models
-    whose recorded input bundles changed are refit.
+    only when its own settings or embedding inputs changed. A saved fold
+    clustering whose labelled tiles differ from the current selection is
+    reassigned, not refit. Risk models whose recorded inputs changed are refit.
     """
     if cluster_fit_mode not in CLUSTER_FIT_MODES:
         raise ValueError(f"cluster_fit_mode must be one of {list(CLUSTER_FIT_MODES)}, got {cluster_fit_mode!r}.")
@@ -284,8 +287,33 @@ def _fit_fold_clustering(
 
     paths, attention = _discovery_inputs(resolved, dirs, folds, ctx.progress)
     fold_paths = {image_id: blocks[folds.index(fold)] for image_id, blocks in paths.items()}
+    embedding_digest = _input_digest(fold_paths)
     if changed == []:
         saved: FoldClusteringCheckpoint = _read_saved(out, artifact, fold)
+        recorded = _recorded_input(out, artifact, fold, EMBEDDINGS_PROVENANCE)
+        if recorded is None:
+            path = out.output_path(artifact, fold=fold)
+            assert path is not None
+            manifest = _manifest(path)
+            if not manifest.get("provenance", {}).get("adopted_from"):
+                if not overwrite:
+                    raise ValueError(f"{artifact} fold={fold} lacks embedding provenance; refit it with --overwrite.")
+                changed = ["embedding provenance"]
+            else:
+                ctx.progress.log(
+                    f"fold={fold}: recording the current embeddings for the adopted historical checkpoint; "
+                    "changes before adoption cannot be verified."
+                )
+                manifest["provenance"][EMBEDDINGS_PROVENANCE] = embedding_digest
+                manifest["provenance"]["embedding_provenance_origin"] = "adopted_current_inputs"
+                write(manifest, path / MANIFEST_NAME, "json")
+        elif recorded != embedding_digest:
+            if not overwrite:
+                raise ValueError(
+                    f"{artifact} fold={fold} embedding inputs changed; pass --overwrite to refit the clustering."
+                )
+            changed = ["embedding inputs"]
+    if changed == []:
         expected = selected_tiles(list(paths), attention, params["attention_cutoff"])
         if _same_tiles(saved.assignments, expected):
             ctx.progress.log(f"reusing {artifact} fold={fold} (exists with the same settings and tiles)")
@@ -307,6 +335,7 @@ def _fit_fold_clustering(
         "morphology", {k: params[k] for k in FOLD_CLUSTERING_KEYS if k != "filter"}, resolved, dirs, fold=fold,
         run_id=ctx.run_id,
     )
+    meta[EMBEDDINGS_PROVENANCE] = embedding_digest
     out.write(artifact, FoldClusteringCheckpoint(clustering=clustering, assignments=assignments), metadata=meta,
               fold=fold)
     ctx.progress.log(f"computed {artifact} fold={fold} clusters={int(clustering.valid_clusters.sum())}")
@@ -375,31 +404,39 @@ def _fit_morphology_fold(
     keys = CLUSTERING_KEYS + (CONSENSUS_KEYS if mode == "consensus" else ()) + RISK_KEYS
     changed = _changed_settings(out, "model_morphology", fold, params, resolved, keys)
     clustering_digest = _bundle_digest(out, "model_morphology_clustering", None) if shared else None
-    if changed == [] and not overwrite:
-        recorded = _recorded_input(out, "model_morphology", fold, CLUSTERING_PROVENANCE)
-        if recorded is None or recorded == clustering_digest:
-            ctx.progress.log(f"skip model_morphology fold={fold} (exists with the same settings)")
-            return "skipped"
-        ctx.progress.log(f"the shared clustering changed; refitting model_morphology fold={fold}")
     if changed and not overwrite:
         raise ValueError(_mismatch_message(f"model_morphology fold={fold}", changed))
 
     paths: dict[str, Path] = {}
     attention: list[pd.DataFrame] = []
     labels: list[pd.DataFrame] = []
-    for ds, store in zip(resolved, stores, strict=True):
+    for ds in resolved:
         meta = ds.dataset().image_metadata.set_index("image_id")
         ids = train_ids(ds, fold, where=ds.where, dirs=dirs)
         missing_meta = [i for i in ids if i not in meta.index]
         if missing_meta:
             raise ValueError(f"Missing image_metadata rows for training slides in {ds.name}: {missing_meta[:5]}")
         labels.append(meta.loc[ids].reset_index())
-        if not shared:
+    label_table = pd.concat(labels, ignore_index=True)
+    risk_inputs = hashlib.sha256(
+        label_table[["image_id", params["target"]]].to_json(orient="split", index=False).encode("utf-8")
+    ).hexdigest()
+    if changed == [] and not overwrite:
+        recorded = _recorded_input(out, "model_morphology", fold, CLUSTERING_PROVENANCE)
+        recorded_labels = _recorded_input(out, "model_morphology", fold, "risk_inputs")
+        same_clustering = recorded == clustering_digest or (recorded is None and mode != "consensus")
+        same_labels = recorded_labels == risk_inputs or (recorded_labels is None and mode != "consensus")
+        if same_clustering and same_labels:
+            ctx.progress.log(f"skip model_morphology fold={fold} (exists with the same settings and inputs)")
+            return "skipped"
+        ctx.progress.log(f"the risk model inputs changed; refitting model_morphology fold={fold}")
+    if not shared:
+        for ds, store in zip(resolved, stores, strict=True):
+            ids = train_ids(ds, fold, where=ds.where, dirs=dirs)
             for image_id in ctx.progress.timed(ids, f"reading attention {ds.name} fold={fold}"):
                 paths[image_id] = _embedding_path(store, ds, fold, image_id)
                 attention.append(store.read("patch_attention", fold=fold, image_id=image_id).assign(
                     image_id=image_id))
-    label_table = pd.concat(labels, ignore_index=True)
     risk_kwargs = {
         "target": params["target"], "significance_alpha": params["significance_alpha"],
         "estimator": params["estimator"], "seed": params["seed"],
@@ -423,6 +460,7 @@ def _fit_morphology_fold(
     meta_out = build_bundle_metadata("morphology", dict(params), resolved, dirs, fold=fold, run_id=ctx.run_id)
     if clustering_digest is not None:
         meta_out[CLUSTERING_PROVENANCE] = clustering_digest
+    meta_out["risk_inputs"] = risk_inputs
     out.write("model_morphology", bundle, metadata=meta_out, fold=fold)
     ctx.progress.log(f"computed model_morphology fold={fold}")
     return "completed"
@@ -460,9 +498,6 @@ def predict_morphology(
         folds = model_folds(store, "model_morphology")
         if not folds:
             raise FileNotFoundError(f"No model_morphology bundle found under {name}.")
-        if not overwrite and store.output_exists("patch_morphology_risk_score"):
-            progress.log(f"skip morphology predictions {name} (exists)")
-            continue
         ids_by_dataset = {ds.name: select_image_ids(ds, cohort_store(ds, dirs), image_ids) for ds in constituents}
         ids = [i for group in ids_by_dataset.values() for i in group]
 
@@ -474,11 +509,15 @@ def predict_morphology(
         if all(pooled):
             clustering = store.read("model_morphology_clustering")
             digest = _manifest(store.path("model_morphology_clustering"))["files"][MODEL_NAME]["sha256"]
-            stale = [
-                fold for fold in folds
-                if _manifest(store.path("model_morphology", fold=fold)).get("provenance", {}).get(
-                    CLUSTERING_PROVENANCE, digest) != digest
-            ]
+            stale = []
+            for fold in folds:
+                recorded = _manifest(store.path("model_morphology", fold=fold)).get("provenance", {}).get(
+                    CLUSTERING_PROVENANCE
+                )
+                if recorded != digest and (
+                    recorded is not None or isinstance(clustering, MorphologyConsensusClustering)
+                ):
+                    stale.append(fold)
             if stale:
                 raise ValueError(
                     f"{name}: model_morphology folds {stale} were fit on another shared clustering; refit them."
@@ -490,15 +529,50 @@ def predict_morphology(
             fold: {i: store.path("aligned_patch_embeddings", fold=fold, image_id=i) for i in ids}
             for fold in embedding_folds
         }
+        split_table = read_splits(constituents[0], dirs, progress=progress)
+        dependencies = {
+            "models": {str(fold): sha256_file(store.path("model_morphology", fold=fold) / MODEL_NAME)
+                       for fold in folds},
+            "clustering": (
+                sha256_file(store.path("model_morphology_clustering") / MODEL_NAME) if clustering is not None else None
+            ),
+            "embeddings": {str(fold): _input_digest(paths[fold]) for fold in embedding_folds},
+            "attention": {
+                str(fold): _input_digest({
+                    image_id: store.path("patch_attention", fold=fold, image_id=image_id) for image_id in ids
+                })
+                for fold in embedding_folds
+            },
+            "image_ids": ids_by_dataset,
+            "splits": None if split_table is None else split_table.to_json(orient="split", index=False),
+            "attention_cutoff": attention_cutoff,
+        }
+        risk_path = store.output_path("patch_morphology_risk_score")
+        provenance_path = risk_path.parent / "prediction-provenance.json" if risk_path is not None else None
+        if not overwrite and store.output_exists("patch_morphology_risk_score"):
+            if provenance_path is None or not provenance_path.exists():
+                raise ValueError(f"{name}: existing morphology predictions lack provenance; use --overwrite.")
+            if json.loads(provenance_path.read_text()) != dependencies:
+                raise ValueError(f"{name}: morphology prediction dependencies changed; use --overwrite.")
+            if not store.output_exists("patch_morphology_presence") or any(
+                not store.output_exists("tile_clusters", image_id=image_id) for image_id in ids
+            ):
+                raise ValueError(f"{name}: morphology prediction outputs are incomplete; use --overwrite.")
+            progress.log(f"skip morphology predictions {name} (dependencies match)")
+            continue
+        if provenance_path is not None:
+            provenance_path.unlink(missing_ok=True)
         attention = {fold: _stack_attention(store, fold, ids, progress) for fold in embedding_folds}
         clusters, presence, risk_score = infer_morphology(
-            models, paths, attention, read_splits(constituents[0], dirs, progress=progress),
+            models, paths, attention, split_table,
             clustering=clustering, attention_cutoff=attention_cutoff, device=device, progress=progress,
         )
         for image_id, group in clusters.groupby("image_id"):
             store.write("tile_clusters", group, image_id=str(image_id))
         store.write("patch_morphology_presence", _tag_constituents(presence, ids_by_dataset))
         store.write("patch_morphology_risk_score", _tag_constituents(risk_score, ids_by_dataset))
+        if provenance_path is not None:
+            write(dependencies, provenance_path, "json")
         progress.log(f"computed morphology predictions {name} slides={len(ids)}")
 
 
@@ -549,6 +623,20 @@ def _same_tiles(left: pd.DataFrame, right: pd.DataFrame) -> bool:
     a = left[TILE_KEY].astype({"image_id": str, "tile_id": "int64"}).sort_values(TILE_KEY, ignore_index=True)
     b = right[TILE_KEY].astype({"image_id": str, "tile_id": "int64"}).sort_values(TILE_KEY, ignore_index=True)
     return a.equals(b)
+
+
+def _input_digest(paths: dict[str, Path]) -> str:
+    """Content identity for image-keyed input files, independent of their locations."""
+    digest = hashlib.sha256()
+    for image_id, path in sorted(paths.items()):
+        before = path.stat()
+        content = sha256_file(path)
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"Input changed while hashing: {path}")
+        digest.update(json.dumps([image_id, content], ensure_ascii=True).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _manifest(bundle_dir: Path) -> dict[str, Any]:
