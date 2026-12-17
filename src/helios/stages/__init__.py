@@ -34,6 +34,7 @@ from helios.stages import (
     concept,
     initialize,
     mil,
+    mitoses,
     morphology,
     report,
     risk,
@@ -53,6 +54,7 @@ STAGES: dict[str, dict[str, Callable[..., None]]] = {
         "augment": augment.prep_augment,
         "tile-features": tile_features.prep_tile_features,
         "cells": cells.prep_cells,
+        "mitoses": mitoses.prep_mitoses,
         "cell-features": cell_features.prep_cell_features,
     },
     "fit": {
@@ -80,6 +82,7 @@ __all__ = [
     "concept",
     "initialize",
     "mil",
+    "mitoses",
     "morphology",
     "report",
     "risk",

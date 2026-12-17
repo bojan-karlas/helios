@@ -8,8 +8,8 @@ external models:
 * :func:`extract_tumor_patches` -- cut patches centred on tumor cells.
 * :func:`classify_mitoses` -- OMG-Net mitotic-figure classification.
 
-The owning stage (:mod:`helios.stages.cells`) chains these per slide and writes
-the ``cells``, ``tumor_cell_patches`` and ``mitotic_cells`` artifacts.
+The owning stages (:mod:`helios.stages.cells` and :mod:`helios.stages.mitoses`)
+write cell coordinates and tumor-patch/mitotic artifacts, respectively.
 
 References
 ----------
@@ -43,6 +43,7 @@ import torchvision
 import torchvision.transforms as T
 from cellvit.inference.inference import CellViTInference
 from cellvit.utils.ressource_manager import SystemConfiguration
+from PIL import Image
 from sklearn.cluster import DBSCAN
 from torch.nn.functional import softmax
 from torch.utils.data import DataLoader, Dataset
@@ -59,6 +60,7 @@ DEFAULT_MIN_CLUSTER_FRAC: float = 0.1
 
 # Raw PanNuke class name (as emitted by CellViT++) treated as tumor.
 TUMOR_CLASS = "Neoplastic"
+DEFAULT_MITOSIS_MPP: float = 0.25
 
 
 def segment_cells(
@@ -318,12 +320,14 @@ def extract_tumor_patches(
     cells: pd.DataFrame,
     *,
     patch_px: int = 64,
+    target_mpp: float | None = DEFAULT_MITOSIS_MPP,
+    image_mpp: float | None = None,
     tumor_class: str = TUMOR_CLASS,
     level: int = 0,
     start: int = 0,
     stop: int | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray]:
-    """Cut a fixed-size RGB patch around every tumor cell in ONE slide.
+    """Cut physically normalized RGB patches around tumor cells in ONE slide.
 
     GRAIN: one whole-slide image per call. Only cells whose ``cell_type``
     equals ``tumor_class`` get a patch, since mitoses are scored in tumor
@@ -337,12 +341,20 @@ def extract_tumor_patches(
         DataFrame from ``segment_cells`` with columns
         ``cell_id, x, y, cell_type``. Coordinates are level-0 pixels.
     patch_px
-        Side length of each square patch, in level-0 pixels.
+        Side length of each output patch in pixels.
+    target_mpp
+        Output microns per pixel. The default gives a 16-micron field of
+        view for a 64-pixel patch. Native level-0 crops are resized with
+        bilinear interpolation. Set to None for legacy native-pixel crops.
+    image_mpp
+        Isotropic source MPP fallback for missing OpenSlide MPP properties.
+        Missing or invalid source resolution raises ValueError rather than
+        assuming a scale.
     tumor_class
         The ``cell_type`` value treated as tumor (PanNuke: "Neoplastic").
     level
         Pyramid level to read from. Coordinates are always interpreted in
-        the level-0 frame (OpenSlide's convention); 0 = full resolution.
+        the level-0 frame. Physically normalized extraction requires level 0.
 
     Returns
     -------
@@ -357,10 +369,17 @@ def extract_tumor_patches(
 
     Notes
     -----
-    Patches are centered on each cell centroid. Windows that run off the
-    slide edge are zero-padded (black) so every patch is exactly
-    ``patch_px`` square, keeping the array shape uniform.
+    Patches are centered on each cell centroid. Source crop dimensions are
+    rounded to the nearest native pixel, using separate x/y MPP values.
+    Windows that run off the slide edge are zero-padded before resizing.
     """
+    if patch_px <= 0:
+        raise ValueError("patch_px must be positive")
+    if target_mpp is not None:
+        if not np.isfinite(target_mpp) or target_mpp <= 0:
+            raise ValueError("target_mpp must be finite and positive")
+        if level != 0:
+            raise ValueError("Physically normalized cell patches require level=0")
     cols = ["cell_id", "x", "y", "cell_type"]
 
     # Keep only tumor cells, preserving order so patch_index aligns with patches.
@@ -383,16 +402,32 @@ def extract_tumor_patches(
 
     with openslide.OpenSlide(wsi_path) as slide:
         W, H = slide.level_dimensions[0]  # level-0 width, height
+        crop_w = crop_h = patch_px
+        if target_mpp is not None:
+            source_mpp = []
+            for axis in ("x", "y"):
+                raw = slide.properties.get(f"openslide.mpp-{axis}")
+                value = float(raw) if raw is not None else image_mpp
+                if value is None or not np.isfinite(value) or value <= 0:
+                    raise ValueError(
+                        f"{wsi_path}: valid source MPP for axis {axis} is required; "
+                        "provide image_mpp when slide MPP metadata is missing"
+                    )
+                source_mpp.append(value)
+            crop_w, crop_h = (max(1, round(patch_px * target_mpp / mpp)) for mpp in source_mpp)
+            patch_index_mpp = tuple(source_mpp)
+        else:
+            patch_index_mpp = None
 
         for i in range(n):
             cx, cy = int(xs[i]), int(ys[i])
 
             # Desired window (top-left inclusive, bottom-right exclusive),
             # centered on the centroid, in level-0 coordinates.
-            x0 = cx - patch_px // 2
-            y0 = cy - patch_px // 2
-            x1 = x0 + patch_px
-            y1 = y0 + patch_px
+            x0 = cx - crop_w // 2
+            y0 = cy - crop_h // 2
+            x1 = x0 + crop_w
+            y1 = y0 + crop_h
 
             # Clamp the *readable* sub-window to the slide, then paste it into
             # the zero patch at the matching offset -> uniform size + padding.
@@ -402,13 +437,21 @@ def extract_tumor_patches(
             if rw <= 0 or rh <= 0:
                 continue  # cell fully outside the slide (essentially never)
 
-            region = slide.read_region((rx0, ry0), level, (rw, rh)).convert("RGB")
-            region = np.asarray(region, dtype=np.uint8)  # (rh, rw, 3)
+            region = np.asarray(slide.read_region((rx0, ry0), level, (rw, rh)).convert("RGB"), dtype=np.uint8)
 
             ox, oy = rx0 - x0, ry0 - y0  # offset of the valid region in the patch
-            patches[i, oy:oy + rh, ox:ox + rw, :] = region
+            if (crop_w, crop_h) == (patch_px, patch_px):
+                patches[i, oy:oy + rh, ox:ox + rw, :] = region
+            else:
+                native_patch = np.zeros((crop_h, crop_w, 3), dtype=np.uint8)
+                native_patch[oy:oy + rh, ox:ox + rw, :] = region
+                patches[i] = np.asarray(
+                    Image.fromarray(native_patch).resize((patch_px, patch_px), Image.Resampling.BILINEAR),
+                    dtype=np.uint8,
+                )
 
     patch_index = tumor[cols].copy()
+    patch_index.attrs["source_mpp"] = patch_index_mpp
     return patch_index, patches
 
 
@@ -529,7 +572,7 @@ class _PatchDataset(Dataset):
 def _load_mitosis_model(ckpt_path: str, device: str):
     """Load + cache the classifier so it isn't re-read from disk per slide.
 
-    prep_cells calls classify_mitoses once per slide in a loop; caching on
+    prep_mitoses calls classify_mitoses once per slide in a loop; caching on
     (ckpt_path, device) means the checkpoint is deserialized only once.
     """
     model = Classifier.load_from_checkpoint(ckpt_path, config=MITOSIS_CONFIG)

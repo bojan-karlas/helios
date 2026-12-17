@@ -23,6 +23,7 @@
 #                  Defaults to (kind == training) when omitted.
 #   - phase:       preprocess | cell | mil | analysis | fusion | report   (coarse grouping for layout/coloring)
 #   - mode:        [train, infer] which workflow(s) the component runs in (some run in both, some train-only).
+#   - stage:       (optional) CLI stage that orchestrates the component.
 #   - fold:        none | map | reduce   (how the component relates to CV folds; default none)
 #                  none   = fold-agnostic (pre-CV or no per-fold behavior).
 #                  map    = runs ONCE PER FOLD (parallel work unit), emits per-fold artifacts (fold in key/path).
@@ -221,7 +222,8 @@ artifacts:
     format: parquet
     path: cells/cell_coordinates/{image_id}.parquet
     description: |
-      All CellViT++ detected cells with location and type (tumor/immune/connective/epithelial/other).
+      CellViT++ detected cells retained after cluster filtering, with cell_id, level-0 x/y coordinates and
+      cell_type. Produced by prep cells; read by prep mitoses and prep cell-features.
 
   - id: tumor_cell_patches
     role: preprocessing
@@ -230,7 +232,11 @@ artifacts:
     format: hdf5
     path: cells/tumor_cell_patches/{image_id}.hdf5
     description: |
-      Square image patches centered on detected tumor cells (input to OMG-Net mitotic classifier).
+      Tumor-cell RGB uint8 patches in dataset patches, ordered like the Neoplastic rows in the cells artifact.
+      New files also store extraction = [version, output_patch_px, target_mpp] (target_mpp 0 means native
+      pixels), and source_mpp = [x, y] (NaN when unavailable, including empty inputs). The default output is
+      64 x 64 at 0.25 microns per pixel. Legacy files can contain only patches; their physical scale is unknown
+      from the file alone. Produced by prep mitoses.
 
   - id: mitotic_cells
     role: preprocessing
@@ -238,7 +244,10 @@ artifacts:
     key: [image_id, cell_id]
     format: parquet
     path: cells/mitotic/{image_id}.parquet
-    description: Per tumor-cell binary mitotic-figure prediction (OMG-Net).
+    description: |
+      One row per classified tumor cell, including cell_id, x, y, cell_type, prob_0, prob_1, mitosis_score,
+      predicted_label and is_mitotic. Includes negative predictions; it is not a table of positives only.
+      Produced by prep mitoses; rows can be linked to the cell artifact by image_id and cell_id.
 
   - id: tile_cell_counts
     role: preprocessing
@@ -652,41 +661,48 @@ components:
     title: CellViT++ Cell Segmentation
     kind: inference
     phase: cell
+    stage: prep.cells
     mode: [train, infer]
-    module: helios.models.cell.segmentation
-    consumes: [wsi]
+    module: helios.components.cells
+    consumes: [wsi, image_metadata]
     produces: [cells]
     description: |
       Run pretrained CellViT++ (from its pip package) to instance-segment all cells and classify type
-      (tumor/immune/connective/epithelial/other) with coordinates. CellViT applies its OWN internal background
-      detection, so no tile_background/mask input is needed here.
+      (tumor/immune/connective/epithelial/other) with coordinates, then filter clusters. Image metadata supplies
+      fallback MPP and magnification when needed. CellViT applies its own internal background detection.
 
   - id: tumor_patch_extraction
     title: Tumor Cell Patch Extraction
     kind: processing
     phase: cell
+    stage: prep.mitoses
     mode: [train, infer]
-    module: helios.processing.tumor_patches
-    consumes: [wsi, cells]
+    module: helios.components.cells
+    consumes: [wsi, image_metadata, cells]
     produces: [tumor_cell_patches]
-    description: Cut square patches centered on detected tumor cells for mitotic classification.
+    description: |
+      Read level-0 regions centered on existing tumor-cell coordinates. Use slide MPP, with image_metadata
+      image_mpp as an isotropic fallback, to crop the requested physical field of view and resize to the model
+      input size. Default 64 pixels at 0.25 microns per pixel corresponds to a 16-micron field of view.
 
   - id: mitotic_classification
     title: OMG-Net Mitotic Figure Classification
     kind: inference
     phase: cell
+    stage: prep.mitoses
     mode: [train, infer]
-    module: helios.models.cell.mitotic
-    consumes: [tumor_cell_patches]
+    module: helios.components.cells
+    consumes: [cells, tumor_cell_patches]
     produces: [mitotic_cells]
     description: |
-      Pass tumor-cell patches through OMG-Net (vendored ResNet-18 model code with pretrained weights) to flag
-      mitotic figures. Inference only -- OMG-Net is trained in a separate repo.
+      Pass row-aligned tumor-cell patches through the pretrained classifier and save per-cell probabilities
+      and labels. The stage requires existing cells and never segments or filters them.
 
   - id: tile_cell_aggregation
     title: Per-Tile Cell Aggregation
     kind: analysis
     phase: cell
+    stage: prep.cell-features
     mode: [train, infer]
     module: helios.analysis.cellular_composition
     consumes: [cells, mitotic_cells, tile_metadata]

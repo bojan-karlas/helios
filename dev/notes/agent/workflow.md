@@ -41,23 +41,33 @@ HELIOS is an end-to-end computational pathology system that takes an H&E-stained
 
 ### Steps
 
-1. **CellViT++ Cell Segmentation**
-   - Performs instance segmentation of all cells in the WSI
-   - Output: Cell Types & Coordinates (tumor cells, immune/lymphocyte cells, other)
+1. **CellViT++ Cell Segmentation** (`prep cells`)
+   - Performs instance segmentation and cell typing, then filters cell clusters
+   - Output: cell IDs, level-0 coordinates and cell types in a per-slide Parquet
+   - Existing coordinates are skipped independently of mitosis outputs
 
-2. **Tumor Cell Patch Extraction**
-   - Extracts small image patches centered on detected tumor cells
-   - Output: Tumor Cell Patches (used as input to mitotic figure classifier)
+2. **Tumor Cell Patch Extraction** (`prep mitoses`)
+   - Reads existing cells and extracts patches centered on tumor cells without rerunning segmentation
+   - Uses source MPP to extract the physical field of view, then resizes to the model input size
+   - Default: 64 x 64 pixels at 0.25 microns per pixel, or approximately 16 x 16 microns
+   - Output: per-slide tumor-cell patch HDF5, with extraction and source MPP provenance for new outputs
 
-3. **OMG-Net Mitotic Figure Classifier**
+3. **OMG-Net Mitotic Figure Classifier** (`prep mitoses`)
    - A binary classifier trained on the **MIDOG++** dataset
    - Classifies each tumor cell patch as mitotic figure or not
-   - Output: Predicted Mitotic Figures (per-cell binary labels)
+   - Output: per-slide Parquet with cell IDs, probabilities and labels for all classified tumor cells
    - Validated performance:
      - MIDOG++ test set: Accuracy = 0.991, F1 = 0.721
      - External validation cohort: Accuracy = 0.996, F1 = 0.563
 
 **Output:** Tumor, Immune, and Mitotic Tumor Cell Coordinates (x/y coordinates with cell type labels across the WSI)
+
+`prep mitoses` skips when both patch and prediction files exist, including legacy files whose scale is not
+recorded; file existence does not verify per-cell completeness. Use `--overwrite` to regenerate them. If either
+output is missing, both are regenerated. Recomputing
+cells invalidates patch and prediction outputs in the output store. After either stage changes results, rerun
+`prep cell-features --overwrite`: existing cellular counts and features are not invalidated automatically.
+Bare `prep` executes the stages in order: `cells`, `mitoses`, then `cell-features`.
 
 ---
 

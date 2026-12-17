@@ -106,11 +106,14 @@ prep:
     tumor_percentile: 75.0
   cells:
     device: cuda
-    patch_px: 64
   initialize:
     create_dataset_yaml: false
     patient_id_regex: null
     symlink: false
+  mitoses:
+    device: cuda
+    patch_px: 64
+    target_mpp: 0.25
   splits:
     group_by: patient_id
     n_folds: 5

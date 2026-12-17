@@ -532,7 +532,7 @@ reports/
             target: COHORT1
             checkpoint: /path/to/c2_to_c1/latest_net_G_A.pth
     ```
-  - Stages that do not use augmentations (`prep thumbnails`, `prep tiles`, `prep tile-features`, `prep cells`) ignore the `augmentations:` field.
+  - Stages that do not use augmentations (`prep thumbnails`, `prep tiles`, `prep tile-features`, `prep cells`, `prep mitoses`) ignore the `augmentations:` field.
   - `helios prep augment --dataset cohorts/train.yaml` reads each constituent's `augmentations:` list and generates the corresponding `tile_augmentation` and `tile_augmentation_features` artifacts under that constituent's `preprocessing_root` and `features_root`.
   - `helios fit mil --dataset cohorts/train.yaml` resolves all configured `augmentations:` for each slide into `SlideFeatureRef.aug_features_paths: tuple[Path, ...]`, verifies they exist on disk, and merges them with the original slide features via per-tile swapping (`aug_mode="replace"`, sampling across the slide's attached augmentations with probability `aug_swap_prob`) or bag pooling (`aug_mode="augment"`).
 
@@ -541,7 +541,20 @@ reports/
 - **Atomic writes:** Every file write uses a sibling temp file (`.<name>.<uuid>.tmp`) + `os.replace()`. Model bundles write `model.pkl` via a temp file and atomically replace `manifest.json` last (removing any prior `manifest.json` first when overwriting).
 - **Re-runnable model provenance:** Alongside `model.pkl` and `manifest.json`, each model bundle writes `config.yaml` (the exact `fit.<noun>` parameter block accepted by `--config`) and `cohort.yaml` (the resolved cohort definition accepted by `--dataset`), so training can be reproduced directly via `helios fit <noun> --dataset <bundle>/cohort.yaml --config <bundle>/config.yaml`.
 - **`.parts/` tables:** Slide-by-slide tabular stages (`prep cell-features` with single `size_mm: float = 0.25`, and per-fold `predict mil`) write `<table.csv>.parts/{image_id}.csv` per slide and deterministically reduce the cohort's parts into `<table.csv>`. Vectorized cohort-wide stages (`predict concept`, `predict morphology`, `predict risk`, `report` summary) write their CSVs atomically without `.parts/`.
-- **Completion & input guards:** Multi-output work units (`prep tiles`, `prep cells`, `predict mil`) are skipped only if all outputs of the unit exist. `segment_cells` uses a unique temp directory per call (`tempfile.mkdtemp(prefix=f"cellvit_{slide_id}_")`). `fit` stages verify all training slides have complete input artifacts before training.
+- **Completion & input guards:** Multi-output work units (`prep tiles`, `prep mitoses`, `predict mil`) are skipped only if all outputs of the unit exist. `prep cells` skips based on cell coordinates independently of mitosis outputs. `segment_cells` uses a unique temp directory per call (`tempfile.mkdtemp(prefix=f"cellvit_{slide_id}_")`). `fit` stages verify all training slides have complete input artifacts before training.
+
+### Cell and mitosis stage boundary
+
+- `prep cells` segments, types and cluster-filters cells; it writes the existing cell-coordinate Parquet only.
+  Recomputing cells removes dependent tumor patches and mitotic predictions from the output store.
+- `prep mitoses` requires existing cells and never reruns segmentation. It writes tumor-cell patches and
+  per-cell mitotic predictions at the existing paths. New patches use a configurable target MPP (default
+  0.25) and record extraction provenance in the HDF5. Existing pairs are retained unless `--overwrite` is
+  specified; file existence does not verify per-cell completeness. Absent or differing provenance is reported.
+  If either patch or prediction output is missing, the stage regenerates both.
+- `prep cell-features` consumes both tables. Changed cells or mitotic predictions do not automatically
+  invalidate tile counts or feature tables: run `prep cell-features --overwrite` to regenerate them.
+  Bare `prep` executes these three stages in that order. Patch configuration belongs under `prep.mitoses`.
 
 ## 2026-10-22: Run-scoped logging & worker status aggregation (AMENDS "Output/report contract")
 

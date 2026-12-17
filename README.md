@@ -402,7 +402,7 @@ browsable live with `helios --help` (and `helios <verb> --help`,
 
 | Verb | Nouns |
 | --- | --- |
-| `prep` | `initialize`, `splits`, `thumbnails`, `tiles`, `augment`, `tile-features`, `cells`, `cell-features` |
+| `prep` | `initialize`, `splits`, `thumbnails`, `tiles`, `augment`, `tile-features`, `cells`, `mitoses`, `cell-features` |
 | `fit` | `mil`, `concept`, `morphology`, `risk` |
 | `predict` | `mil`, `concept`, `morphology`, `risk` |
 | `report` | *(single command)* |
@@ -413,6 +413,14 @@ Bare `helios prep --dataset ...` runs every prep noun in order, starting with
 `splits` is optional: it is skipped with a warning when the metadata lacks its
 grouping or stratification columns (for example, an unlabeled inference
 cohort). An explicit `helios prep splits` still fails in that case.
+
+`prep cells` performs segmentation, cell typing and cluster filtering only.
+`prep mitoses` reads existing cells, extracts tumor-cell patches at 0.25 microns
+per pixel by default, and writes mitotic predictions. Complete existing mitosis
+outputs are retained, including legacy patches; use `--overwrite` to regenerate
+them, then rerun `prep cell-features --overwrite`. Recomputed cells invalidate
+their output-store patches and predictions. Patch settings belong under
+`prep.mitoses` in config files; the former `--mitosis-only` flag is removed.
 
 Under the hood the package is organized in three layers:
 

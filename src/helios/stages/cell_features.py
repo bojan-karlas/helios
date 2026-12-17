@@ -73,8 +73,8 @@ def prep_cell_features(
 
     GRAIN CONTRACT: per-tile counts and per-slide cellular features are computed
     for a single ``size_mm`` per slide, persisted as ``cellular_features.csv.parts``
-    and reduced into ``cellular_features.csv``. Requires the cell pipeline
-    (``prep cells``) and tile metadata (``prep tiles``).
+    and reduced into ``cellular_features.csv``. Requires cells (``prep cells``),
+    mitotic predictions (``prep mitoses``) and tile metadata (``prep tiles``).
 
     ``size_mm`` is a scalar per invocation. Run tile-size sweeps as separate
     jobs; within an invocation, parallelism is over slides.

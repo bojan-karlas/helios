@@ -1,7 +1,8 @@
 """``helios prep <noun>`` -- derive data artifacts (no model fitting).
 
 Bare ``helios prep`` runs every prep noun in order (initialize -> splits ->
-thumbnails -> tiles -> augment -> tile-features -> cells -> cell-features) using
+thumbnails -> tiles -> augment -> tile-features -> cells -> mitoses ->
+cell-features) using
 config/default parameters; ``splits`` is skipped when the metadata cannot
 support it. A noun runs just that stage with its own flags. Each command
 resolves effective parameters (defaults + ``--config`` + flags), builds a
@@ -437,12 +438,11 @@ def cells(
     ray_address: str | None = RAY_ADDRESS,
     max_cpus: int | None = MAX_CPUS,
     output_dir: Path | None = OUTPUT_DIR,
-    patch_px: int | None = typer.Option(None, "--patch-px", help="Tumor patch edge length in pixels."),
     device: str | None = typer.Option(None, "--device", help="Torch device (cuda, cpu)."),
     config: Path | None = _CONFIG,
     overwrite: bool = _OVERWRITE,
 ) -> None:
-    """Segment cells, cut tumor patches, and classify mitoses."""
+    """Segment, type and cluster-filter cells without mitosis processing."""
     from helios.config.stage_config import load_stage_params
     from helios.stages.cells import prep_cells
 
@@ -456,7 +456,7 @@ def cells(
         logs_dir=logs_dir,
         run_tag=run_tag, output_dir=output_dir,
     )
-    overrides = {"patch_px": patch_px, "device": device}
+    overrides = {"device": device}
     params = load_stage_params("prep", "cells", config_path=config, overrides=overrides)
     prep_cells(
         datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel, overwrite=overwrite,
@@ -464,6 +464,49 @@ def cells(
         **params,
     )
     typer.echo("prep cells: done")
+
+
+@prep_app.command("mitoses")
+def mitoses(
+    dataset: list[str] = _DATASET,
+    preprocessing_dir: Path | None = PREPROCESSING_DIR,
+    models_dir: Path | None = MODELS_DIR,
+    results_dir: Path | None = RESULTS_DIR,
+    logs_dir: Path | None = LOGS_DIR,
+    run_tag: str | None = RUN_TAG,
+    ray_address: str | None = RAY_ADDRESS,
+    max_cpus: int | None = MAX_CPUS,
+    output_dir: Path | None = OUTPUT_DIR,
+    patch_px: int | None = typer.Option(None, "--patch-px", min=1, help="Output tumor patch edge length in pixels."),
+    target_mpp: float | None = typer.Option(
+        None, "--target-mpp", help="Cell patch microns per pixel (default: 0.25).",
+    ),
+    device: str | None = typer.Option(None, "--device", help="Torch device (cuda, cpu)."),
+    config: Path | None = _CONFIG,
+    overwrite: bool = _OVERWRITE,
+) -> None:
+    """Extract tumor patches and classify mitoses using existing cells."""
+    from helios.config.stage_config import load_stage_params
+    from helios.stages.mitoses import prep_mitoses
+
+    invocation = prepare_invocation(
+        dataset,
+        preprocessing_dir=preprocessing_dir,
+        models_dir=models_dir,
+        results_dir=results_dir,
+        ray_address=ray_address,
+        max_cpus=max_cpus,
+        logs_dir=logs_dir,
+        run_tag=run_tag, output_dir=output_dir,
+    )
+    overrides = {"patch_px": patch_px, "target_mpp": target_mpp, "device": device}
+    params = load_stage_params("prep", "mitoses", config_path=config, overrides=overrides)
+    prep_mitoses(
+        datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel, overwrite=overwrite,
+        progress=invocation.progress(),
+        **params,
+    )
+    typer.echo("prep mitoses: done")
 
 
 @prep_app.command("cell-features")

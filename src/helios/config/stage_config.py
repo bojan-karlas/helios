@@ -50,6 +50,13 @@ def load_stage_params(
 
     if config_path is not None:
         user = _load_yaml(config_path)
+        if verb == "prep" and noun == "cells":
+            moved = {"patch_px", "target_mpp", "mitosis_only"}.intersection(user.get(verb, {}).get(noun, {}))
+            if moved:
+                raise ValueError(
+                    "Mitosis processing has moved to prep mitoses. Move patch_px and target_mpp "
+                    "to prep.mitoses and remove mitosis_only from prep.cells."
+                )
         if verb == "fit" and noun == "mil" and "augmentation_target" in user.get(verb, {}).get(noun, {}):
             raise ValueError(
                 "augmentation_target has been removed. Use augmentations: [directory, ...] "

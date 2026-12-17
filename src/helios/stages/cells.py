@@ -1,11 +1,7 @@
-"""Stage: cell detection & classification (``helios prep cells``).
+"""Stage: cell segmentation, typing and filtering (``helios prep cells``).
 
-Runs the full cell pipeline per slide: CellViT++ segmentation (``cells``) →
-tumor-cell patch extraction (``tumor_cell_patches``) → OMG-Net mitotic
-classification (``mitotic_cells``). All three external models are inference-only.
-
-The implementations live in :mod:`helios.components.cells`; this stage only
-chains them per slide and writes artifacts.
+Writes classified cell coordinates. Tumor patches and mitotic classifications
+are produced independently by ``helios prep mitoses``.
 """
 
 from __future__ import annotations
@@ -16,7 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from helios.components.cells import classify_mitoses, cluster_based_filtering, extract_tumor_patches
+from helios.components.cells import cluster_based_filtering
 from helios.data.io import ArtifactStore
 from helios.progress import DEFAULT_PROGRESS, Progress
 from helios.stages._runtime import (
@@ -33,10 +29,7 @@ from helios.stages._runtime import (
     select_image_ids,
 )
 
-CELL_OUTPUTS = ("cells", "tumor_cell_patches", "mitotic_cells")
-
 # -- configurable defaults (source of truth for configs/default.yaml) ----------
-DEFAULT_PATCH_PX: int = 64
 DEFAULT_DEVICE: str = "cuda"
 
 
@@ -53,8 +46,8 @@ def _mpp_magnification_fallback(image_metadata: pd.DataFrame, image_id: str) -> 
     mpp = row["image_mpp"].iloc[0] if "image_mpp" in row else None
     magnification = row["image_magnification"].iloc[0] if "image_magnification" in row else None
     return (
-        float(mpp) if pd.notna(mpp) else None,
-        int(magnification) if pd.notna(magnification) else None,
+        float(mpp) if mpp is not None and pd.notna(mpp) else None,
+        int(magnification) if magnification is not None and pd.notna(magnification) else None,
     )
 
 
@@ -63,16 +56,17 @@ def prep_cells(
     datasets: DatasetArgs,
     dirs: StorageDirs | None = None,
     parallel: ParallelConfig | None = None,
-    patch_px: int = DEFAULT_PATCH_PX,
     device: str = DEFAULT_DEVICE,
     image_ids: list[str] | None = None,
     overwrite: bool = False,
     progress: Progress = DEFAULT_PROGRESS,
 ) -> None:
-    """Segment cells, cut tumor patches, and classify mitoses for every slide.
+    """Segment, type and cluster-filter cells for every slide.
 
-    GRAIN CONTRACT: one image per work unit; the three components are chained
-    per slide. The mitotic step always re-runs when cells were re-segmented.
+    GRAIN CONTRACT: one image per work unit. Existing cell coordinates are
+    skipped independently of mitosis outputs. Recomputed cells invalidate saved
+    tumor patches and mitotic predictions in the output store. Run prep mitoses
+    afterwards, then explicitly regenerate derived cellular features.
     """
     cfg = parallel or ParallelConfig()
     n_gpus = available_gpu_count() if device.startswith("cuda") else 0
@@ -93,7 +87,6 @@ def prep_cells(
                 store=store,
                 slides=cohort.slides,
                 image_metadata=cohort.image_metadata,
-                patch_px=patch_px,
                 device=device,
                 cpus=cpus_per_slide,
                 overwrite=overwrite,
@@ -113,18 +106,14 @@ def _cells(
     store: ArtifactStore,
     slides: Mapping[str, Path],
     image_metadata: pd.DataFrame,
-    patch_px: int,
     device: str,
     cpus: int,
     overwrite: bool,
 ) -> str:
     wsi_path = str(slides[image_id])
-    if not overwrite and all(store.output_exists(a, image_id=image_id) for a in CELL_OUTPUTS):
+    if not overwrite and store.output_exists("cells", image_id=image_id):
         ctx.progress.log(f"skip cells image={image_id} (exists)")
         return "skipped"
-    # The last output doubles as the unit's completion marker: clear it before recomputing.
-    store.remove("mitotic_cells", image_id=image_id)
-
     image_mpp, image_magnification = _mpp_magnification_fallback(image_metadata, image_id)
     cells = run_cellvit_isolated(
         wsi_path,
@@ -135,12 +124,8 @@ def _cells(
         worker_log_path=ctx.log_path,
     )
     cells = cluster_based_filtering(cells)
+    store.remove("mitotic_cells", image_id=image_id)
+    store.remove("tumor_cell_patches", image_id=image_id)
     store.write("cells", cells, image_id=image_id)
-
-    patch_index, patches = extract_tumor_patches(wsi_path, cells, patch_px=patch_px)
-    store.write("tumor_cell_patches", {"patches": patches}, image_id=image_id)
-
-    mitotic = classify_mitoses(patches, patch_index, device=device)
-    store.write("mitotic_cells", mitotic, image_id=image_id)
-    ctx.progress.log(f"computed cells + mitotic image={image_id}")
+    ctx.progress.log(f"computed cells image={image_id}; regenerate mitoses and cellular features")
     return "completed"

@@ -1,7 +1,7 @@
 %% Auto-generated from the HELIOS pipeline spec. Do not edit by hand.
 graph LR
   subgraph preprocess
-    cv_splits_generation["CV Splits Generation"]
+    splits_generation["CV Splits Generation"]
     thumbnail_extraction["Thumbnail Extraction"]
     tile_extraction["Tile Extraction"]
     background_removal["Background Removal"]
@@ -45,6 +45,7 @@ graph LR
   end
   aligned_patch_embeddings["Aligned Patch Embeddings"]
   aligned_slide_embedding["Aligned Slide Embedding"]
+  aligned_slide_embedding_grad["Aligned Slide Embedding Gradient"]
   background_mask["Background Mask (Debug)"]
   case_assets["Rendered Report Assets"]
   case_report["Case Report (JSON)"]
@@ -54,7 +55,6 @@ graph LR
   cellular_risk_score["Cellular Composition Risk Score"]
   clinical_risk_score["Clinical Risk Score"]
   cohort_summary["Cohort Summary Table"]
-  cv_splits["Cross-Validation Splits"]
   helios_risk_score["HELIOS Risk Score"]
   image_metadata["Image Metadata Table"]
   mitotic_cells["Mitotic Figure Labels"]
@@ -70,6 +70,7 @@ graph LR
   patch_morphology_risk_score["Patch Morphology Risk Score"]
   path_concept_predictions["Concept Predictions"]
   path_concept_risk_score["Concept-Based Risk Score"]
+  splits["Cross-Validation Splits"]
   staging_risk_score["Staging Risk Score"]
   survival_curve["Survival Curve"]
   thumbnail["Slide Thumbnail"]
@@ -85,8 +86,8 @@ graph LR
   whole_image_risk_score["Whole-Image Risk Score (Per-Fold)"]
   whole_image_risk_score_ensemble["Whole-Image Risk Score (Ensemble)"]
   wsi["Whole Slide Image"]
-  image_metadata --> cv_splits_generation
-  cv_splits_generation --> cv_splits
+  image_metadata --> splits_generation
+  splits_generation --> splits
   wsi --> thumbnail_extraction
   thumbnail_extraction --> thumbnail
   wsi --> tile_extraction
@@ -104,10 +105,13 @@ graph LR
   tile_augmentation --> feature_extraction_augmented
   feature_extraction_augmented --> tile_augmentation_features
   wsi --> cell_segmentation
+  image_metadata --> cell_segmentation
   cell_segmentation --> cells
   wsi --> tumor_patch_extraction
+  image_metadata --> tumor_patch_extraction
   cells --> tumor_patch_extraction
   tumor_patch_extraction --> tumor_cell_patches
+  cells --> mitotic_classification
   tumor_cell_patches --> mitotic_classification
   mitotic_classification --> mitotic_cells
   cells --> tile_cell_aggregation
@@ -118,7 +122,7 @@ graph LR
   tile_augmentation_features --> mil_training
   tile_background --> mil_training
   image_metadata --> mil_training
-  cv_splits --> mil_training
+  splits --> mil_training
   mil_training --> model_mil
   tile_features --> mil_inference
   tile_background --> mil_inference
@@ -126,56 +130,57 @@ graph LR
   mil_inference --> aligned_patch_embeddings
   mil_inference --> patch_attention
   mil_inference --> aligned_slide_embedding
+  mil_inference --> aligned_slide_embedding_grad
   mil_inference --> whole_image_risk_score
   whole_image_risk_score --> whole_image_risk_reduce
-  cv_splits --> whole_image_risk_reduce
+  splits --> whole_image_risk_reduce
   whole_image_risk_reduce --> whole_image_risk_score_ensemble
   tile_cell_counts --> cellular_features_compute
   cellular_features_compute --> cellular_features
   cellular_features --> cellular_risk_training
   image_metadata --> cellular_risk_training
-  cv_splits --> cellular_risk_training
+  splits --> cellular_risk_training
   cellular_risk_training --> model_cellular
   cellular_features --> cellular_risk_infer
   model_cellular --> cellular_risk_infer
-  cv_splits --> cellular_risk_infer
+  splits --> cellular_risk_infer
   cellular_risk_infer --> cellular_risk_score
   aligned_slide_embedding --> concept_models_training
   whole_image_risk_score --> concept_models_training
   image_metadata --> concept_models_training
-  cv_splits --> concept_models_training
+  splits --> concept_models_training
   concept_models_training --> model_concepts
   aligned_slide_embedding --> concept_infer
   whole_image_risk_score --> concept_infer
   model_concepts --> concept_infer
-  cv_splits --> concept_infer
+  splits --> concept_infer
   concept_infer --> path_concept_predictions
   concept_infer --> path_concept_risk_score
   aligned_patch_embeddings --> morphology_training
   patch_attention --> morphology_training
   image_metadata --> morphology_training
-  cv_splits --> morphology_training
+  splits --> morphology_training
   morphology_training --> model_morphology
   aligned_patch_embeddings --> morphology_infer
   patch_attention --> morphology_infer
   model_morphology --> morphology_infer
-  cv_splits --> morphology_infer
+  splits --> morphology_infer
   morphology_infer --> tile_clusters
   morphology_infer --> patch_morphology_presence
   morphology_infer --> patch_morphology_risk_score
   image_metadata --> staging_risk_training
-  cv_splits --> staging_risk_training
+  splits --> staging_risk_training
   staging_risk_training --> model_staging
   image_metadata --> staging_risk_infer
   model_staging --> staging_risk_infer
-  cv_splits --> staging_risk_infer
+  splits --> staging_risk_infer
   staging_risk_infer --> staging_risk_score
   image_metadata --> clinical_risk_training
-  cv_splits --> clinical_risk_training
+  splits --> clinical_risk_training
   clinical_risk_training --> model_clinical
   image_metadata --> clinical_risk_infer
   model_clinical --> clinical_risk_infer
-  cv_splits --> clinical_risk_infer
+  splits --> clinical_risk_infer
   clinical_risk_infer --> clinical_risk_score
   cellular_risk_score --> fusion_training
   path_concept_risk_score --> fusion_training
@@ -183,7 +188,7 @@ graph LR
   staging_risk_score --> fusion_training
   clinical_risk_score --> fusion_training
   image_metadata --> fusion_training
-  cv_splits --> fusion_training
+  splits --> fusion_training
   fusion_training --> model_fusion
   cellular_risk_score --> fusion_infer
   path_concept_risk_score --> fusion_infer
@@ -191,7 +196,7 @@ graph LR
   staging_risk_score --> fusion_infer
   clinical_risk_score --> fusion_infer
   model_fusion --> fusion_infer
-  cv_splits --> fusion_infer
+  splits --> fusion_infer
   fusion_infer --> helios_risk_score
   fusion_infer --> survival_curve
   helios_risk_score --> case_report_build
@@ -210,7 +215,7 @@ graph LR
   patch_attention --> assets_render
   cells --> assets_render
   thumbnail --> assets_render
-  cv_splits --> assets_render
+  splits --> assets_render
   assets_render --> case_assets
   case_report --> markdown_render
   case_assets --> markdown_render
@@ -231,6 +236,6 @@ graph LR
   classDef dataNode fill:#FAC802,stroke:#000000,stroke-width:2px,color:#000;
   classDef compNode fill:#2BBFD9,stroke:#000000,stroke-width:2px,color:#000;
   classDef trainNode fill:#C670D2,stroke:#000000,stroke-width:2px,color:#000;
-  class aligned_patch_embeddings,aligned_slide_embedding,background_mask,case_assets,case_report,case_report_md,cells,cellular_features,cellular_risk_score,clinical_risk_score,cohort_summary,cv_splits,helios_risk_score,image_metadata,mitotic_cells,model_cellular,model_clinical,model_concepts,model_fusion,model_mil,model_morphology,model_staging,patch_attention,patch_morphology_presence,patch_morphology_risk_score,path_concept_predictions,path_concept_risk_score,staging_risk_score,survival_curve,thumbnail,tile_augmentation,tile_augmentation_features,tile_background,tile_cell_counts,tile_clusters,tile_features,tile_metadata,tiles,tumor_cell_patches,whole_image_risk_score,whole_image_risk_score_ensemble,wsi dataNode;
-  class cv_splits_generation,thumbnail_extraction,tile_extraction,background_removal,stain_augmentation,feature_extraction,feature_extraction_augmented,cell_segmentation,tumor_patch_extraction,mitotic_classification,tile_cell_aggregation,mil_inference,whole_image_risk_reduce,cellular_features_compute,cellular_risk_infer,concept_infer,morphology_infer,staging_risk_infer,clinical_risk_infer,fusion_infer,case_report_build,assets_render,markdown_render,cohort_summarize compNode;
+  class aligned_patch_embeddings,aligned_slide_embedding,aligned_slide_embedding_grad,background_mask,case_assets,case_report,case_report_md,cells,cellular_features,cellular_risk_score,clinical_risk_score,cohort_summary,helios_risk_score,image_metadata,mitotic_cells,model_cellular,model_clinical,model_concepts,model_fusion,model_mil,model_morphology,model_staging,patch_attention,patch_morphology_presence,patch_morphology_risk_score,path_concept_predictions,path_concept_risk_score,splits,staging_risk_score,survival_curve,thumbnail,tile_augmentation,tile_augmentation_features,tile_background,tile_cell_counts,tile_clusters,tile_features,tile_metadata,tiles,tumor_cell_patches,whole_image_risk_score,whole_image_risk_score_ensemble,wsi dataNode;
+  class splits_generation,thumbnail_extraction,tile_extraction,background_removal,stain_augmentation,feature_extraction,feature_extraction_augmented,cell_segmentation,tumor_patch_extraction,mitotic_classification,tile_cell_aggregation,mil_inference,whole_image_risk_reduce,cellular_features_compute,cellular_risk_infer,concept_infer,morphology_infer,staging_risk_infer,clinical_risk_infer,fusion_infer,case_report_build,assets_render,markdown_render,cohort_summarize compNode;
   class mil_training,cellular_risk_training,concept_models_training,morphology_training,staging_risk_training,clinical_risk_training,fusion_training trainNode;
