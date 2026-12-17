@@ -66,6 +66,55 @@ def test_failed_segmentation_preserves_previous_outputs(tmp_path, monkeypatch):
     assert args["store"].exists("mitotic_cells", image_id=image_id)
 
 
+def test_full_slide_option_is_forwarded_to_segmentation(tmp_path, monkeypatch):
+    image_id, args, segment, _ = _setup(tmp_path, monkeypatch)
+    args["overwrite"] = True
+    args["include_background"] = True
+    assert cells._cells(image_id, MagicMock(), **args) == "completed"
+    assert segment.call_args.kwargs["include_background"] is True
+
+
+@pytest.mark.parametrize("include_background", [False, True])
+def test_isolated_cellvit_forwards_full_slide_option(monkeypatch, include_background):
+    import ray
+
+    from helios.components import cells as component_cells
+    from helios.stages._ray import run_cellvit_isolated
+
+    segment = MagicMock(return_value=pd.DataFrame())
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(component_cells, "segment_cells", segment)
+
+    run_cellvit_isolated("slide.tif", include_background=include_background)
+
+    assert segment.call_args.kwargs.get("include_background", False) is include_background
+
+
+def test_isolated_cellvit_passes_full_slide_option_to_child(monkeypatch):
+    import ray
+
+    from helios.stages import _ray
+
+    process = MagicMock(returncode=1, stdout="", stderr="expected failure")
+    run = MagicMock(return_value=process)
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(_ray.subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match="expected failure"):
+        _ray.run_cellvit_isolated("slide.tif", include_background=True)
+
+    assert "'include_background': True" in run.call_args.args[0][2]
+
+
+def test_cli_passes_full_slide_option(tmp_path, monkeypatch):
+    root = make_cohort(tmp_path, n_images=1)
+    prepare = MagicMock()
+    monkeypatch.setattr(cells, "prep_cells", prepare)
+    result = CliRunner().invoke(app, ["prep", "cells", "--dataset", str(root), "--include-background"])
+    assert result.exit_code == 0, result.output
+    assert prepare.call_args.kwargs["include_background"] is True
+
+
 def test_cells_stage_dispatch_has_only_segmentation_parameters(tmp_path, monkeypatch):
     root = make_cohort(tmp_path, n_images=1)
     dispatch = MagicMock()

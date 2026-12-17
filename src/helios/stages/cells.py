@@ -57,6 +57,7 @@ def prep_cells(
     dirs: StorageDirs | None = None,
     parallel: ParallelConfig | None = None,
     device: str = DEFAULT_DEVICE,
+    include_background: bool = False,
     image_ids: list[str] | None = None,
     overwrite: bool = False,
     progress: Progress = DEFAULT_PROGRESS,
@@ -67,6 +68,8 @@ def prep_cells(
     skipped independently of mitosis outputs. Recomputed cells invalidate saved
     tumor patches and mitotic predictions in the output store. Run prep mitoses
     afterwards, then explicitly regenerate derived cellular features.
+    Set include_background to process the entire slide when tissue masking
+    misses tissue; this can be substantially slower.
     """
     cfg = parallel or ParallelConfig()
     n_gpus = available_gpu_count() if device.startswith("cuda") else 0
@@ -90,6 +93,7 @@ def prep_cells(
                 device=device,
                 cpus=cpus_per_slide,
                 overwrite=overwrite,
+                include_background=include_background,
             ),
             stage=f"cells {ds.name}",
             progress=progress,
@@ -109,12 +113,14 @@ def _cells(
     device: str,
     cpus: int,
     overwrite: bool,
+    include_background: bool = False,
 ) -> str:
     wsi_path = str(slides[image_id])
     if not overwrite and store.output_exists("cells", image_id=image_id):
         ctx.progress.log(f"skip cells image={image_id} (exists)")
         return "skipped"
     image_mpp, image_magnification = _mpp_magnification_fallback(image_metadata, image_id)
+    extra = {"include_background": True} if include_background else {}
     cells = run_cellvit_isolated(
         wsi_path,
         device=device,
@@ -122,6 +128,7 @@ def _cells(
         image_magnification=image_magnification,
         available_cpus=cpus,
         worker_log_path=ctx.log_path,
+        **extra,
     )
     cells = cluster_based_filtering(cells)
     store.remove("mitotic_cells", image_id=image_id)

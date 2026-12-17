@@ -439,6 +439,10 @@ def cells(
     max_cpus: int | None = MAX_CPUS,
     output_dir: Path | None = OUTPUT_DIR,
     device: str | None = typer.Option(None, "--device", help="Torch device (cuda, cpu)."),
+    include_background: bool | None = typer.Option(
+        None, "--include-background/--no-include-background",
+        help="Process the entire slide when tissue masking misses tissue; much slower.",
+    ),
     config: Path | None = _CONFIG,
     overwrite: bool = _OVERWRITE,
 ) -> None:
@@ -456,7 +460,7 @@ def cells(
         logs_dir=logs_dir,
         run_tag=run_tag, output_dir=output_dir,
     )
-    overrides = {"device": device}
+    overrides = {"device": device, "include_background": include_background}
     params = load_stage_params("prep", "cells", config_path=config, overrides=overrides)
     prep_cells(
         datasets=invocation.datasets, dirs=invocation.dirs, parallel=invocation.parallel, overwrite=overwrite,

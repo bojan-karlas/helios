@@ -63,7 +63,8 @@ def prep_mitoses(
 
     GRAIN CONTRACT: one image per work unit. Existing cell coordinates are
     required and are never modified. New patches default to 0.25 microns per
-    pixel; target_mpp=None requests legacy native-pixel extraction.
+    pixel; target_mpp=None requests legacy native-pixel extraction. Cohort
+    image_mpp takes precedence; missing values trigger a slide-MPP warning.
 
     Complete outputs are preserved even if their extraction provenance is
     missing or differs. Use overwrite to regenerate both patches and predictions,

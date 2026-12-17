@@ -27,6 +27,7 @@ mitotic-figure dataset incl. MIDOG++):
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import tempfile
 from functools import cache
@@ -72,6 +73,7 @@ def segment_cells(
     image_magnification: int | None = None,
     available_cpus: int | None = None,
     available_memory_mb: int | None = None,
+    include_background: bool = False,
 ) -> pd.DataFrame:
     """Instance-segment and type every cell in ONE slide (CellViT++).
 
@@ -96,6 +98,9 @@ def segment_cells(
         is retried once with these passed as explicit ``--wsi_mpp`` /
         ``--wsi_magnification`` overrides; if neither is available, no retry
         is attempted.
+    include_background
+        Process all slide patches, bypassing tissue-mask selection. This can
+        recover tissue missed by the default mask but is substantially slower.
 
     Returns
     -------
@@ -144,11 +149,8 @@ def segment_cells(
                 nuclei_taxonomy="pannuke",
                 geojson=True,
             )
-            detector.process_wsi(
-                wsi_path=wsi_path,
-                wsi_mpp=mpp,
-                wsi_magnification=magnification,
-            )
+            kwargs = {"min_intersection_ratio": 0.0} if include_background else {}
+            detector.process_wsi(wsi_path=wsi_path, wsi_mpp=mpp, wsi_magnification=magnification, **kwargs)
         finally:
             ray.shutdown()
 
@@ -347,9 +349,9 @@ def extract_tumor_patches(
         view for a 64-pixel patch. Native level-0 crops are resized with
         bilinear interpolation. Set to None for legacy native-pixel crops.
     image_mpp
-        Isotropic source MPP fallback for missing OpenSlide MPP properties.
-        Missing or invalid source resolution raises ValueError rather than
-        assuming a scale.
+        Isotropic source MPP from cohort metadata. If None, a warning is
+        emitted and x/y MPP are read from the slide. Invalid or unavailable
+        source resolution raises ValueError.
     tumor_class
         The ``cell_type`` value treated as tumor (PanNuke: "Neoplastic").
     level
@@ -370,7 +372,8 @@ def extract_tumor_patches(
     Notes
     -----
     Patches are centered on each cell centroid. Source crop dimensions are
-    rounded to the nearest native pixel, using separate x/y MPP values.
+    rounded to the nearest native pixel. Slide x/y MPP values are used
+    separately only when cohort MPP is absent.
     Windows that run off the slide edge are zero-padded before resizing.
     """
     if patch_px <= 0:
@@ -404,16 +407,21 @@ def extract_tumor_patches(
         W, H = slide.level_dimensions[0]  # level-0 width, height
         crop_w = crop_h = patch_px
         if target_mpp is not None:
-            source_mpp = []
-            for axis in ("x", "y"):
-                raw = slide.properties.get(f"openslide.mpp-{axis}")
-                value = float(raw) if raw is not None else image_mpp
-                if value is None or not np.isfinite(value) or value <= 0:
-                    raise ValueError(
-                        f"{wsi_path}: valid source MPP for axis {axis} is required; "
-                        "provide image_mpp when slide MPP metadata is missing"
-                    )
-                source_mpp.append(value)
+            if image_mpp is not None:
+                if not np.isfinite(image_mpp) or image_mpp <= 0:
+                    raise ValueError(f"{wsi_path}: cohort source MPP must be finite and positive")
+                source_mpp = [image_mpp, image_mpp]
+            else:
+                logging.getLogger("helios").warning(
+                    "%s: cohort image_mpp is missing; using slide MPP metadata", wsi_path,
+                )
+                source_mpp = []
+                for axis in ("x", "y"):
+                    raw = slide.properties.get(f"openslide.mpp-{axis}")
+                    value = float(raw) if raw is not None else None
+                    if value is None or not np.isfinite(value) or value <= 0:
+                        raise ValueError(f"{wsi_path}: valid source MPP for axis {axis} is required")
+                    source_mpp.append(value)
             crop_w, crop_h = (max(1, round(patch_px * target_mpp / mpp)) for mpp in source_mpp)
             patch_index_mpp = tuple(source_mpp)
         else:

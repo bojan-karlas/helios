@@ -669,7 +669,8 @@ components:
     description: |
       Run pretrained CellViT++ (from its pip package) to instance-segment all cells and classify type
       (tumor/immune/connective/epithelial/other) with coordinates, then filter clusters. Image metadata supplies
-      fallback MPP and magnification when needed. CellViT applies its own internal background detection.
+      fallback MPP and magnification when needed. CellViT applies its own internal background detection by
+      default; include_background processes all patches when tissue masking misses tissue.
 
   - id: tumor_patch_extraction
     title: Tumor Cell Patch Extraction
@@ -681,9 +682,9 @@ components:
     consumes: [wsi, image_metadata, cells]
     produces: [tumor_cell_patches]
     description: |
-      Read level-0 regions centered on existing tumor-cell coordinates. Use slide MPP, with image_metadata
-      image_mpp as an isotropic fallback, to crop the requested physical field of view and resize to the model
-      input size. Default 64 pixels at 0.25 microns per pixel corresponds to a 16-micron field of view.
+      Read level-0 regions centered on existing tumor-cell coordinates. Use image_metadata image_mpp
+      isotropically to crop the requested physical field of view; if absent, warn and use slide x/y MPP.
+      Resize to the model input size. Default 64 pixels at 0.25 microns per pixel gives a 16-micron field.
 
   - id: mitotic_classification
     title: OMG-Net Mitotic Figure Classification

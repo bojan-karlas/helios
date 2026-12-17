@@ -543,6 +543,7 @@ def run_cellvit_isolated(
     available_cpus: int | None = None,
     available_memory_mb: int | None = None,
     worker_log_path: str | Path | None = None,
+    include_background: bool = False,
 ) -> Any:
     """Run ``segment_cells`` in-process, or in an isolated child process when inside a Ray worker.
 
@@ -562,6 +563,8 @@ def run_cellvit_isolated(
         "available_cpus": available_cpus,
         "available_memory_mb": available_memory_mb,
     }
+    if include_background:
+        kwargs["include_background"] = True
     if not ray.is_initialized():
         return segment_cells(wsi_path, **kwargs)
 

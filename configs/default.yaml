@@ -106,6 +106,7 @@ prep:
     tumor_percentile: 75.0
   cells:
     device: cuda
+    include_background: false
   initialize:
     create_dataset_yaml: false
     patient_id_regex: null

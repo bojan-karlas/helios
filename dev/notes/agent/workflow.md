@@ -43,12 +43,14 @@ HELIOS is an end-to-end computational pathology system that takes an H&E-stained
 
 1. **CellViT++ Cell Segmentation** (`prep cells`)
    - Performs instance segmentation and cell typing, then filters cell clusters
+   - Can process background patches with `--include-background` when the tissue mask misses tissue
    - Output: cell IDs, level-0 coordinates and cell types in a per-slide Parquet
    - Existing coordinates are skipped independently of mitosis outputs
 
 2. **Tumor Cell Patch Extraction** (`prep mitoses`)
    - Reads existing cells and extracts patches centered on tumor cells without rerunning segmentation
    - Uses source MPP to extract the physical field of view, then resizes to the model input size
+   - Uses cohort `image_mpp`; if missing, warns and uses the slide's x/y MPP metadata
    - Default: 64 x 64 pixels at 0.25 microns per pixel, or approximately 16 x 16 microns
    - Output: per-slide tumor-cell patch HDF5, with extraction and source MPP provenance for new outputs
 
